@@ -326,3 +326,19 @@ ln -s ~/conf/vim.backup-2026-11-02/init.vim ~/.config/nvim/init.vim
 
 (The backup dir is a full copy of `vim/` from 2026-11-02, including `vimrc`, `init.vim`,
 `UltiSnips/`, `colors/`, `syntax/`, `ftdetect/`.)
+
+## Table viewers (2026-11-12)
+
+`vim-scimark` was replaced by `lua/tableview.lua`. The table-like structure under the cursor
+is detected (LaTeX `tabular`/`longtable`, Typst `#table(...)`/`#grid(...)`, Markdown pipe
+tables, wide-space separated columns), exported as TSV, and opened in a terminal viewer.
+
+- `<leader>te` — open in the session's default viewer (`vim.g.table_viewer`, default sc-im).
+  If the viewer binary is missing, an error is shown and nothing happens.
+- `<leader>tE` — Telescope-select the viewer (sc-im / VisiData) and remember it for the
+  session. `:TableView [name]` and `:TableViewer` are the underlying commands.
+- When the viewer exits, the TSV is read back and the table is regenerated in the original
+  syntax (cell contents update; Markdown/Typst/whitespace tables re-render fully, LaTeX keeps
+  row rules and only updates cell contents positionally).
+- Tests: `nvim --headless -n "+lua dofile('/tmp/opencode/tableview-test.lua')"` (round trips,
+  error paths, fake-viewer edit loop) plus a real sc-im open/save/read-back check.

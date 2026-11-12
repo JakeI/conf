@@ -261,6 +261,12 @@ vim.keymap.set("n", "<leader>lC", function() vim.fn.setloclist(0, {}) end, { des
 -- --- n: Navigation ----------------------------------------------------------------
 vim.keymap.set("n", "<leader>nn", "<Cmd>Lex 30<CR>", { desc = "toggle netrw sidebar [:Lexplore]" })
 
+-- --- t: tables (any table-like structure: markdown, LaTeX tabular, Typst, columns) --
+vim.keymap.set("n", "<leader>te", function() require("tableview").open() end,
+  { desc = "open table under cursor in sc-im [:TableView]" })
+vim.keymap.set("n", "<leader>tE", function() require("tableview").pick() end,
+  { desc = "pick table viewer (sc-im/visidata) [:TableViewer]" })
+
 -- --- git (searching; hunk navigation is set up by gitsigns) ------------------------
 vim.keymap.set("n", "<leader>gg", [[/^[>=<][>=<][>=<][>=<][>=<][>=<][>=<]<CR>]],
   { desc = "search next merge conflict" })

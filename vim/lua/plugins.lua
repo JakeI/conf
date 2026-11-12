@@ -354,11 +354,9 @@ return {
         { "<leader>tg", "<Cmd>TableModeGridTable<CR>", "format grid table" },
         { "<leader>tp", "<Cmd>TableModePipeTable<CR>", "format pipe table" },
         { "<leader>tr", "<Cmd>TableModeRealign<CR>", "realign table" },
-        { "<leader>te", "<Cmd>OpenInScim<CR>", "open markdown table in sc-im" },
       })
     end,
   },
-  { "mipmip/vim-scimark", ft = "markdown", cmd = "OpenInScim" },
   {
     "img-paste-devs/img-paste.vim",
     ft = "markdown",
