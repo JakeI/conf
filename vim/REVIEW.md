@@ -430,3 +430,73 @@ pty suite with the full config and real key codes
 (`/tmp/opencode/markdown-e2e.py`, 16 checks — S-Down/S-Left/S-Right in insert
 mode, insert-mode continuation, body-text shifting, limits, visual shifting,
 `<leader>np/nP` normal + visual, mapping presence, plain `<Left>` unaffected).
+
+## AI Advanced Paste via opencode (2026-11-13)
+
+Port of the PowerToys "Advanced Paste" custom actions to
+`lua/aipaste.lua`, running text transformations on a selection through the
+`opencode` CLI. The six prompts from `/tmp/settings.json` are ported verbatim
+into `aipaste-prompts.yaml` (`\r\r` → blank line, `\r` → newline); the
+"semantic lines" action's fixed 80-character width is parameterised with a
+`{textwidth}` placeholder. New actions are added by appending to the YAML
+(`name`/`desc`/`key`/`output` plus a block-scalar `prompt`) — the parser is a
+minimal YAML subset (top-level list of maps, one block scalar per item),
+cached with mtime invalidation, and tolerates `- ` bullet lines inside the
+prompt text. Placeholders: `{text}` (the selection; every prompt ends with
+`--- TEXT ---\n{text}`), `{language}` (buffer filetype, "plain text" when
+empty) and `{textwidth}` (buffer textwidth, 80 when unset).
+
+Mappings (which-key group `<leader>z` "AI paste"; the action characters come
+from the YAML `key:` field):
+
+- `<leader>z{key}` — visual: apply to the selection; normal: operator
+  (`<leader>zfap` professionalizes a paragraph, `<leader>zfiw` a word).
+- `<leader>zz` — Telescope action picker (also offers a custom-query entry);
+  a selection active when the picker opens survives the round trip.
+- `<leader>zM` — Telescope model picker (`opencode models`), annotated
+  `local` / `KIT` (internal `kit/*`) / `free` (`opencode/*-free`) / `hosted`;
+  the current model is marked. Selection is stored in `vim.g.aipaste_model`.
+- `<leader>za` — custom query via `vim.ui.input` (visual: the selection is
+  captured before the input box opens; normal: a `g@` motion follows).
+- `<leader>zr` — toggle running-session mode; `<leader>z?` — status.
+
+Commands: `:AIPaste [name]` (visual selection, `'<,'>` range, or paragraph
+around the cursor; no name → picker), `:AIPasteCustom {query}` (also with a
+range), `:AIModel [id]`, `:AIPasteSession [on|off]`.
+
+Output modes per action: `replace` (selection replaced, head/tail of the
+first/last line preserved, single-line results may collapse the range),
+`below` (result inserted under the selection), `float` (result in a centered
+popup, closed with `q`/`<Esc>`).
+
+Backend: `opencode run --format json` (jsonl events; the `part.text` of all
+`type=="text"` events is concatenated) with `-m <model>`, default
+`kit/kit.glm-5.3-flash` (fast KIT-internal model). Standalone runs are started
+`--archived` so they stay out of the session lists; session mode (`<leader>zr`)
+instead continues the newest session of this folder/repo (`opencode session
+list --format json`, preferring a session whose `directory` equals the cwd).
+`vim.g.aipaste_timeout` (default 180 s) kills hanging runs — nvim reports its
+own timeout kill as exit code 124, which is shown as a timeout. Errors
+(nonzero exit, timeout, empty model output, missing/corrupt prompts file) are
+reported via `vim.notify` and never touch the buffer; a buffer closed or
+selection edited while running falls back to the popup.
+
+Tests: headless module suite with a fake `opencode` binary
+(`/tmp/opencode/ap/run-tests.sh` → `/tmp/opencode/ap/aipaste-test.lua`,
+60 checks — YAML parsing incl. verbatim action names, completer filtering,
+argv construction (`--format json`, `--archived` vs `-s <session>` with
+cwd-matching preference, model flag, single prompt argument), placeholder
+substitution, replace/below/float application, multi-line collapse,
+snapshot-changed and buffer-closed fallbacks, exit-1/empty/timeout error
+paths, session-list failure fallback, missing prompts file, operator `'[`/`']`
+marks) and a full-config pty end-to-end suite (`/tmp/opencode/ap/e2e.py`,
+27 checks — visual `<leader>zf`, operator `<leader>zfiw`, `<leader>zd` float
+round trip, `:AIPasteCustom` paragraph and `:'<,'>` range, `:AIPaste name`
+with a line range, `<leader>zM` model selection, `<leader>zz` picker on the
+paragraph, session mode using `-s`, `<leader>z?`). One real smoke run against
+`opencode` with `kit/kit-local-for-opencode` applied a spelling fix
+(`/tmp/opencode/ap/smoke.lua`). Two quirks surfaced by testing:
+`a[i], a[i] = x, y` lost the model argument (Lua's unspecified multiple
+assignment order — both indices evaluated before assigning), and `vip` inside
+picker callbacks leaves the mode change deferred, so the paragraph range is
+now computed directly instead of via `vip` + `mode()`.

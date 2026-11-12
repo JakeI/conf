@@ -549,4 +549,7 @@ end
 -- =============================================================================
 require("lsp").commands()
 
+-- AI Advanced Paste (see lua/aipaste.lua; mappings under <leader>z)
+require("aipaste").setup()
+
 -- firenvim / neovide laststatus handling is gone; firenvim was removed (see REVIEW.md)

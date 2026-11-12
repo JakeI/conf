@@ -169,6 +169,7 @@ return {
         { "<leader>s", group = "Specific" },
         { "<leader>S", group = "Spectre" },
         { "<leader>t", group = "Table" },
+        { "<leader>z", group = "AI paste" },
         { "<leader>v", group = "csv" },
         { "<leader>w", group = "Window" },
         { "<leader>x", group = "VimTeX" },
