@@ -368,3 +368,65 @@ now clamped to the last character (`init.lua`, `mouse_clamp`):
   `mouse-fullcfg.py`): 16 checks + 5 full-config checks — clamping, no padding,
   in-line default, visual press/drag semantics, fast press→drag anchoring,
   double/triple click, cross-window clamping, statusline/tabline safety.
+
+## Markdown: Obsidian-parity helpers (2026-11-12)
+
+The three vault templater-js templates are ported to `lua/markdown.lua`, plus
+heading level shifting. All mappings are buffer-local for markdown files
+(`filetype_maps` now accepts an optional 4th element with the modes).
+
+Clipboard path templates (`<leader>np` / `<leader>nP`, normal + visual):
+
+- `<leader>np` — paste the clipboard as `<path>`: surrounding quotes stripped,
+  backslashes normalized to `/`, wrapped in `<...>` with a `file://` scheme
+  unless the path already carries one (`https://`, `mailto:`, `obsidian://`, …).
+- `<leader>nP` — same path wrapped as `[text](<path>)`; the link text is the
+  active selection, or the path's basename in normal mode.
+- Template quirks kept: a multiline clipboard or a multiline selection is
+  pasted raw without transformation. Clipboard is read from the `+` register
+  (xclip fallback); a trailing newline (xclip) is trimmed.
+
+Heading keys (insert mode; also on selections in visual mode):
+
+- `<S-Down>` — insert a heading of the same level as the nearest heading at or
+  above the cursor (h1 if none), below the cursor line; typing continues
+  right after the `### ` prefix (port of
+  `templater_insert_heading_of_same_level_as_above.md`).
+- `<S-Left>` — promote: one `#` fewer on the nearest heading at or above the
+  cursor (body text is fine; the heading itself moves).
+- `<S-Right>` — demote: one `#` more.
+- Visual `<S-Left>`/`<S-Right>` — promote/demote every ATX heading in the
+  selection, non-heading lines untouched.
+- Levels clamp to 1..6; h1 cannot promote, h6 cannot demote; `<S-Left>` with
+  no heading above is a deliberate no-op (no fallback to the word motion).
+- Heading syntax is ATX only (`^#+%s` — `#hashtag` without a space is not a
+  heading); the rest of the line (incl. multibyte text) is preserved; the
+  cursor keeps its position on the heading text.
+
+Shift+arrow keybinding conflicts:
+
+- No global or plugin mapping of `<S-Left/Right/Up/Down>` exists (full
+  `maplist()` scan in normal config, plain and markdown buffers — only ours,
+  buffer-local).
+- nvim 0.12 parses the legacy modified-arrow codes (`CSI 1;2D/C/B`, what
+  terminals send for shift+arrows) natively, also without any terminfo or
+  kitty-protocol negotiation — verified with raw pty bytes.
+- Inside zellij 0.46 (the environment here: Ghostty → zellij → nvim): zellij
+  pushes `CSI > 1 u` (disambiguate) to the host. Per the kitty keyboard
+  protocol spec, arrows with modifiers keep their legacy `CSI 1;2D/C/B`
+  encoding under that flag. A functional test with the full config inside a
+  real zellij session confirmed `<S-Down>` inserts the heading, `<S-Left>`
+  promotes, `<S-Right>` demotes, and visual `<S-Right>` demotes the selection
+  — i.e. the mappings work inside zellij with a kitty-protocol host terminal.
+  (`support_kitty_keyboard_protocol false` is *not* needed; with a host that
+  never answers the protocol queries it even swallowed all pane input in
+  nested-pty tests. Also: in kitty-protocol form, shifted arrows are
+  `CSI 1;2D` — codes like `CSI 68;2u` are shift+`d`, not shift+Left.)
+
+Tests: headless module suite (`/tmp/opencode/markdown-test.lua`, 43 checks —
+template core incl. Windows paths/quotes/schemes, clipboard paste in normal
+and visual mode, heading insert/shift, clamps, multibyte) and an end-to-end
+pty suite with the full config and real key codes
+(`/tmp/opencode/markdown-e2e.py`, 16 checks — S-Down/S-Left/S-Right in insert
+mode, insert-mode continuation, body-text shifting, limits, visual shifting,
+`<leader>np/nP` normal + visual, mapping presence, plain `<Left>` unaffected).

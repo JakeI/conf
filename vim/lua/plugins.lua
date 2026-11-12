@@ -14,7 +14,9 @@ end
 local function filetype_maps(name, filetypes, mappings)
   local function apply(buf)
     for _, m in ipairs(mappings) do
-      vim.keymap.set("n", m[1], m[2], { buffer = buf, silent = true, desc = m[3] })
+      -- m = { lhs, rhs, desc [, modes] }; default mode is normal
+      vim.keymap.set(m[4] or "n", m[1], m[2],
+        { buffer = buf, silent = true, desc = m[3] })
     end
   end
   vim.api.nvim_create_autocmd("FileType", {
@@ -300,6 +302,22 @@ return {
         { "<leader>e<", "<Cmd>HeaderDecrease<CR>", "decrease markdown header" },
         { "<leader>e>", "<Cmd>HeaderIncrease<CR>", "increase markdown header" },
         { "<leader>nF", "<Cmd>setlocal foldmethod=syntax<CR>", "fold markdown document" },
+        -- Obsidian parity: paste paths from the clipboard
+        { "<leader>np", function() require("markdown").paste_path(false) end,
+          "paste path from clipboard as <path>", { "n", "x" } },
+        { "<leader>nP", function() require("markdown").paste_path(true) end,
+          "paste path from clipboard as markdown [link](<path>)", { "n", "x" } },
+        -- Obsidian parity: heading level keys
+        { "<S-Down>", function() require("markdown").insert_heading_below() end,
+          "insert heading of same level as above", "i" },
+        { "<S-Left>", function() require("markdown").shift_heading(-1) end,
+          "promote heading (fewer #)", "i" },
+        { "<S-Right>", function() require("markdown").shift_heading(1) end,
+          "demote heading (more #)", "i" },
+        { "<S-Left>", function() require("markdown").shift_visual(-1) end,
+          "promote headings in selection (fewer #)", "x" },
+        { "<S-Right>", function() require("markdown").shift_visual(1) end,
+          "demote headings in selection (more #)", "x" },
       })
     end,
   },
