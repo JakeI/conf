@@ -342,3 +342,29 @@ tables, wide-space separated columns), exported as TSV, and opened in a terminal
   row rules and only updates cell contents positionally).
 - Tests: `nvim --headless -n "+lua dofile('/tmp/opencode/tableview-test.lua')"` (round trips,
   error paths, fake-viewer edit loop) plus a real sc-im open/save/read-back check.
+
+## Mouse click clamping (2026-11-12)
+
+With `virtualedit=all`, clicking past end-of-line placed the cursor in virtual
+space and typing there padded the line with spaces. Left clicks and drags are
+now clamped to the last character (`init.lua`, `mouse_clamp`):
+
+- `<LeftMouse>`/`<LeftDrag>` are `n`/`x` map-expr mappings calling
+  `v:lua.MouseClampPress/Drag`. Past-EOL events are replayed as a `<Cmd>` call
+  that emulates the default gesture at the clamped position (a click moves the
+  cursor, a drag starts/extends visual selection, a click in visual mode leaves
+  it — nvim 0.12 defaults). Presses clamp to the last character's byte column so
+  no coladd virtual space lingers.
+- In-line clicks/drags are emulated with the identical code path (drags cannot
+  be replayed: a replayed drag event is coalesced away when the next real mouse
+  event follows immediately, which broke the drag anchor at real drag speed).
+- Multi-clicks are kept: double-click selects the word, triple-click the line
+  (Lua-side tracking of same-cell presses within 500 ms).
+- Clicks on the fold/sign/number columns, statusline/tabline and in terminal
+  buffers replay the original key (default handling: fold toggling, window
+  clicks, forwarding to the terminal app; terminal buffers additionally get
+  buffer-local identity mappings via `TermOpen`).
+- Tested with real SGR mouse input through a pty (`/tmp/opencode/mouse-final.py`,
+  `mouse-fullcfg.py`): 16 checks + 5 full-config checks — clamping, no padding,
+  in-line default, visual press/drag semantics, fast press→drag anchoring,
+  double/triple click, cross-window clamping, statusline/tabline safety.

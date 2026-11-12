@@ -64,6 +64,109 @@ vim.opt.list          = true
 vim.opt.listchars     = "tab:▶‒,nbsp:␣,eol:↲,trail:∙,extends:▶,precedes:◀"
 vim.opt.showcmd       = true
 vim.opt.mouse         = "a"
+-- Clicks/dragging must never place the cursor beyond the end of a line:
+-- with 'virtualedit' the default click behaviour lands in virtual space and
+-- typing there silently pads the line with spaces. Only past-EOL clicks are
+-- clamped to the last character (coladd 0, no virtual space); everything else
+-- keeps the default behaviour.
+-- NOTE: this needs a Vimscript map-expr: keys returned from Lua callback
+-- mappings are dropped for mouse events, and map-expr evaluation blocks
+-- direct cursor changes — so actions are replayed as <Cmd> commands. Presses
+-- are handled manually (not replayed) because a replayed press gets coalesced
+-- away when the first drag motion arrives right after it, which would break
+-- the drag anchor.
+local K_CMD = vim.api.nvim_replace_termcodes("<Cmd>", true, false, true)
+local K_CR = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+local K_ESC = vim.api.nvim_replace_termcodes("<Esc>", true, false, true)
+local is_visual = { v = true, V = true, ["\22"] = true }
+
+-- executed from <Cmd>: default press/drag behaviour with a clamped position
+function MouseClampDo(winid, line, col, kind, mode)   -- luacheck: ignore (v:lua)
+  if is_visual[mode] then
+    if kind == "press" then
+      -- a click leaves visual mode (nvim 0.12 default), a drag extends it
+      vim.api.nvim_feedkeys(K_ESC, "n", false)
+    end
+  elseif kind == "drag" then
+    vim.cmd("normal! v") -- a drag starts visual selection from the cursor
+  end
+  if winid ~= vim.api.nvim_get_current_win() then
+    vim.api.nvim_set_current_win(winid)
+  end
+  vim.api.nvim_win_set_cursor(winid, { line, col })
+end
+
+-- byte column of the first byte of the last character (cursor ON the last
+-- char instead of in virtual space behind it, which 'virtualedit' would keep)
+local function last_char_col(text)
+  if text == "" then
+    return 0
+  end
+  return #vim.fn.strcharpart(text, 0, vim.fn.strchars(text) - 1)
+end
+
+-- executed from <Cmd>: double/triple/... click (default: 2 = word, 3 = line)
+function MouseClampMultiClick(count)                  -- luacheck: ignore (v:lua)
+  if count % 2 == 0 then
+    vim.api.nvim_feedkeys("viw", "n", false) -- select word at the click
+  else
+    vim.api.nvim_feedkeys("V", "n", false)   -- select line at the click
+  end
+end
+
+local uv = vim.uv or vim.loop
+local last_click = { t = 0, row = -1, col = -1, count = 0 }
+local function mouse_clamp(kind, lhs)
+  local pos = vim.fn.getmousepos()
+  if pos.winid == 0 or pos.line < 1
+    or not vim.api.nvim_win_is_valid(pos.winid) then
+    return lhs -- off-buffer click (statusline, border, ...): default handling
+  end
+  local info = vim.fn.getwininfo(pos.winid)
+  local textoff = (info and info[1] and info[1].textoff) or 0
+  if pos.wincol <= textoff then
+    return lhs -- fold/sign/number column: default handling (fold toggling)
+  end
+  local buf = vim.api.nvim_win_get_buf(pos.winid)
+  if vim.bo[buf].buftype == "terminal" then
+    return lhs -- terminal buffer: default handling forwards to the terminal app
+  end
+  local line = vim.api.nvim_buf_get_lines(buf, pos.line - 1, pos.line, true)[1] or ""
+  local past = pos.column > #line
+  if kind ~= "press" then
+    last_click.count = 0 -- a drag interrupts multi-click sequences
+    -- NOTE: drags are never replayed: a replayed drag event gets coalesced
+    -- away when the next real mouse event arrives right after it (real
+    -- dragging!), so in-text drags are emulated like past-EOL drags.
+    local col0 = past and #line or pos.column - 1
+    local mode = vim.fn.mode():sub(1, 1)
+    return K_CMD .. string.format("call v:lua.MouseClampDo(%d,%d,%d,'drag','%s')",
+      pos.winid, pos.line, col0, mode) .. K_CR
+  end
+  -- press: multi-click detection (same cell within 500 ms)
+  local now = uv.hrtime() / 1e9
+  if pos.screenrow == last_click.row and pos.screencol == last_click.col
+    and now - last_click.t < 0.5 then
+    last_click.count = last_click.count + 1
+    last_click.t = now
+    return K_CMD .. string.format("call v:lua.MouseClampMultiClick(%d)", last_click.count) .. K_CR
+  end
+  last_click = { t = now, row = pos.screenrow, col = pos.screencol, count = 1 }
+  -- press: clamp to the last character (a normal-mode cursor cannot sit past
+  -- it; with 'virtualedit' the byte col #line would linger as virtual space)
+  local col0 = past and last_char_col(line) or pos.column - 1
+  local mode = vim.fn.mode():sub(1, 1)
+  return K_CMD .. string.format("call v:lua.MouseClampDo(%d,%d,%d,'press','%s')",
+    pos.winid, pos.line, col0, mode) .. K_CR
+end
+function MouseClampPress(lhs) return mouse_clamp("press", lhs) end   -- luacheck: ignore (v:lua)
+function MouseClampDrag(lhs) return mouse_clamp("drag", lhs) end     -- luacheck: ignore (v:lua)
+vim.cmd([[
+  nmap  <expr> <silent> <LeftMouse> v:lua.MouseClampPress("\<LeftMouse>")
+  xmap  <expr> <silent> <LeftMouse> v:lua.MouseClampPress("\<LeftMouse>")
+  nmap  <expr> <silent> <LeftDrag>  v:lua.MouseClampDrag("\<LeftDrag>")
+  xmap  <expr> <silent> <LeftDrag>  v:lua.MouseClampDrag("\<LeftDrag>")
+]])
 vim.opt.updatetime    = 100                -- fast git signs
 vim.opt.termguicolors = true
 vim.opt.background    = "dark"
@@ -404,6 +507,13 @@ vim.api.nvim_create_autocmd("TermOpen", {
     vim.opt_local.cursorline = false
     vim.opt_local.cursorcolumn = false
     vim.opt_local.scrolloff = 0
+    -- identity mappings shadow the global clamp mappings so mouse events go
+    -- straight through to the terminal app (which may use them itself)
+    for _, mode in ipairs({ "n", "x" }) do
+      for _, key in ipairs({ "<LeftMouse>", "<LeftDrag>" }) do
+        vim.keymap.set(mode, key, key, { buffer = true, remap = true, silent = true })
+      end
+    end
   end,
 })
 vim.api.nvim_create_autocmd("BufEnter", { group = group, pattern = "term://*", command = "startinsert" })
