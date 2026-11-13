@@ -1,0 +1,1931 @@
+-- mathpreview.lua – math / image preview via the kitty graphics protocol.
+--
+-- Replaces the old standalone/ LaTeX preview (CursorHold → xelatex →
+-- zathura): everything now renders transparently *inside* the terminal
+-- next to the text, no window popping up.
+--
+-- What it previews (in this order):
+--   1. a file path under the cursor: png/jpg/gif/webp/bmp (scaled), svg,
+--      pdf (first page) and csv/tsv (rendered as a LaTeX table)
+--   2. math under the cursor, depending on filetype:
+--      - tex/latex/markdown/pandoc/...: \begin{env}...\end{env} (equation,
+--        align, tikzpicture, ...), $$...$$ blocks, $...$, \(...\), \[...\]
+--      - typst: $...$ math
+--      - python/julia: the current line converted to LaTeX
+--        (c**2 / c^2 → c^2, sqrt(x) → \sqrt{x}, alpha → \alpha, ...)
+--
+-- Pipeline: LaTeX/Typst/CSV → pdf → ghostscript bbox (natural size) →
+-- gs -sDEVICE=pngalpha at a density chosen so the PNG has exactly the
+-- display pixel size (crisp, no rescaling) → composite over a semi-white
+-- backdrop (default 40% opaque white) → kitty graphics protocol (chunked
+-- base64).  Placements are put at the cursor or in one of the four window
+-- corners; :MathPreviewFull renders near-fullscreen.
+--
+-- Latency: the compiled pdf is cached in M.state, so zoom changes re-run
+-- only ghostscript (+ the backdrop composite) — no LaTeX recompile.  While
+-- a render runs, a small hourglass icon (pre-rendered with ImageMagick at
+-- setup, no LaTeX involved) is shown at the position the real image will
+-- take; a failed render replaces it with a bug icon and, if the LaTeX log
+-- yields an error line, a short "LaTeX: ..." hint image (label:, no LaTeX).
+--
+-- Triggers: the auto preview fires on CursorHold AND immediately on
+-- CursorMoved / WinEnter, so entering a window with the cursor already
+-- inside a math block previews at once.  Moving WITHIN the same subject in
+-- the same window does nothing at all (no recompile, not even a re-place).
+-- Leaving a subject swaps the displayed image for a pre-generated dimmed Σ
+-- (idle) icon; if no new subject is previewed within
+-- g:mathpreview_idle_timeout seconds the image is removed entirely.
+--
+-- Exactly one image is ever visible: every placement emits the explicit
+-- delete of the previous image id plus a delete-all of placements inside
+-- the same atomic write as the new transmit/place.
+--
+-- The user's tex dir (~/conf/tex) is put on TEXINPUTS so \usepackage{greek}
+-- picks up the personal greek.sty, and the combining-character filter from
+-- ~/conf/tex/replace-combining.sh is inlined below.
+--
+-- Commands:
+--   :MathPreview        render math/image under the cursor (corner placement)
+--   :MathPreviewFull    render near-fullscreen (fits the window)
+--   :MathPreviewCycle   cycle the placement through the four corners
+--   :MathPreviewClear   remove the image from the terminal
+--   :MathPreviewToggle  enable/disable the auto preview (CursorHold +
+--                       CursorMoved/WinEnter triggers)
+--   :MathPreviewZoom n  set the zoom (clamped to 0.5 .. 8)
+--   :MathPreviewReset   remove the image and reset the corner to the default
+--
+-- Mappings (see setup()): <leader>y group ("Math preview"):
+--   <leader>yp preview   <leader>yf fullscreen   <leader>yc cycle
+--   <leader>yC clear     <leader>yt toggle auto
+--   <leader>y+ zoom in   <leader>y- zoom out    (x1.25 steps, 0.5 .. 8)
+--
+-- Variables:
+--   vim.g.mathpreview_enabled   false = CursorHold auto preview off
+--                               (default: on).  Manual commands always work.
+--   vim.g.mathpreview_filetypes filetypes for the auto preview
+--                               (default tex/latex/markdown/pandoc/typst/
+--                               python/julia)
+--   vim.g.mathpreview_preamble  extra LaTeX preamble lines for the wrapper
+--                               document (multi-line string)
+--   vim.g.mathpreview_texdir    tex dir on TEXINPUTS (default "~/conf/tex")
+--   vim.g.mathpreview_zoom      display size multiplier for LaTeX renders
+--                               (default 2; the natural 12pt math height is
+--                               drawn zoom*one cell tall)
+--   vim.g.mathpreview_bg_alpha  opacity of the white backdrop the rendered
+--                               formula is composited over (default 0.4;
+--                               0 = fully transparent background, skips the
+--                               composite step)
+--   vim.g.mathpreview_raster_scale how much larger raster images (png/jpg
+--                               hover) are displayed than 1:1 pixels
+--                               (default 5, further multiplied by the zoom;
+--                               clamped to fit the window)
+--   vim.g.mathpreview_timeout   per-command timeout in seconds (default 15)
+--   vim.g.mathpreview_idle_timeout  seconds after leaving a subject until the
+--                               displayed image is removed (Σ idle icon shows
+--                               immediately on leaving; default 5, 0 = keep
+--                               the Σ icon forever, no delayed removal)
+--
+-- Test hooks (used by the headless test suite, harmless otherwise):
+--   M._emit           override to capture raw terminal output
+--   M._cell_override  fixed {cell_width_px, cell_height_px}
+--   M._* helpers      pure functions (extraction, conversion, math)
+--
+-- Note on the cell-size query: a short-lived child process asks the terminal
+-- for its cell size (CSI 16t) while nvim's event loop is blocked inside
+-- io.popen (otherwise nvim's TUI would consume the response).  It runs once
+-- (result is cached until :resize), normally from the first auto preview
+-- while the user is idle, and falls back to a 10×20 cell after 1 s if the
+-- terminal does not answer.
+local M = {}
+
+local fn = vim.fn
+local api = vim.api
+
+local ESC_G = "\27_G"
+local ST = "\27\\"
+
+-- ---------------------------------------------------------------------------
+-- config
+-- ---------------------------------------------------------------------------
+local function gvar(name, default)
+  local v = vim.g["mathpreview_" .. name]
+  if v == nil then
+    return default
+  end
+  return v
+end
+
+local function notify(msg, level)
+  vim.notify("MathPreview: " .. msg, level or vim.log.levels.WARN)
+end
+
+-- ---------------------------------------------------------------------------
+-- zoom / background alpha / raster scale (runtime-adjustable config)
+-- ---------------------------------------------------------------------------
+-- zoom: display size multiplier for LaTeX renders.  Starts from
+-- g:mathpreview_zoom (default 2), adjustable at runtime via <leader>y+/-
+-- or :MathPreviewZoom.  Also multiplies the raster display scale.
+M._zoom = nil
+local function cur_zoom()
+  return M._zoom or tonumber(gvar("zoom", 2.0)) or 2.0
+end
+M._cur_zoom = cur_zoom -- test hook
+
+-- white backdrop opacity for rendered formulas (0 = skip the composite)
+local function bg_alpha()
+  return tonumber(gvar("bg_alpha", 0.4)) or 0
+end
+M._bg_alpha = bg_alpha -- test hook
+
+-- raster (png/jpg) display scale at zoom 1
+local function raster_scale()
+  return tonumber(gvar("raster_scale", 5)) or 5
+end
+M._raster_scale = raster_scale -- test hook
+
+function M.zoom_set(z)
+  z = tonumber(z)
+  if not z then
+    z = cur_zoom()
+  end
+  z = math.min(math.max(z, 0.5), 8)
+  M._zoom = z
+  notify(("zoom %.2f"):format(z), vim.log.levels.INFO)
+  return z
+end
+
+-- ×1.25 / ÷1.25 zoom step from the mappings; re-renders from the pdf cache
+function M.zoom_step(factor)
+  M.zoom_set(cur_zoom() * factor)
+  M.rerender()
+end
+
+-- ---------------------------------------------------------------------------
+-- small utilities
+-- ---------------------------------------------------------------------------
+local function readfile(path)
+  local f = io.open(path, "rb")
+  if not f then
+    return nil
+  end
+  local data = f:read("*a")
+  f:close()
+  return data
+end
+
+local function trim(s)
+  return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function is_png(data)
+  return data and #data > 24 and data:sub(1, 8) == "\137PNG\r\n\26\n"
+end
+
+-- PNG IHDR: signature(8) + len(4) + "IHDR"(4) + width(4) + height(4)
+local function png_dims(data)
+  if not is_png(data) then
+    return nil
+  end
+  local w = data:byte(17) * 16777216 + data:byte(18) * 65536 + data:byte(19) * 256 + data:byte(20)
+  local h = data:byte(21) * 16777216 + data:byte(22) * 65536 + data:byte(23) * 256 + data:byte(24)
+  if w > 0 and h > 0 then
+    return w, h
+  end
+  return nil
+end
+
+local B64CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local function b64(data)
+  local out = {}
+  for i = 1, #data, 3 do
+    local a, b, c = data:byte(i, i + 2)
+    local n = a * 65536 + (b or 0) * 256 + (c or 0)
+    local s = B64CHARS:sub(math.floor(n / 262144) % 64 + 1, math.floor(n / 262144) % 64 + 1)
+      .. B64CHARS:sub(math.floor(n / 4096) % 64 + 1, math.floor(n / 4096) % 64 + 1)
+      .. B64CHARS:sub(math.floor(n / 64) % 64 + 1, math.floor(n / 64) % 64 + 1)
+      .. B64CHARS:sub(n % 64 + 1, n % 64 + 1)
+    if not c then
+      s = s:sub(1, b and 3 or 2) .. (b and "=" or "==")
+    end
+    out[#out + 1] = s
+  end
+  return table.concat(out)
+end
+
+local function gcmd(params, payload)
+  return ESC_G .. params .. ";" .. (payload or "") .. ST
+end
+
+-- raw terminal output: write to /dev/tty so the bytes bypass nvim's stdout
+-- buffering and the TUI's own output (same trick image.nvim uses).  When
+-- /dev/tty is unavailable (nvim's UI/server split leaves the server process
+-- without a controlling terminal), fall back to stdout — but the TUI sets
+-- stdout O_NONBLOCK, so a multi-megabyte fullscreen image write fails part
+-- way with EAGAIN and the picture is silently truncated.  Keep an ordered
+-- queue and retry short/EAGAIN writes from the event loop instead.
+local uv = vim.uv or vim.loop
+local tty_fd = nil        -- /dev/tty fd once opened; false = stdout fallback
+local write_queue = {}    -- pending small chunks, emitted strictly in order
+local pumping = false
+local write_retries = 0
+-- small writes only: on a non-blocking tty (nvim's TUI sets stdout
+-- O_NONBLOCK) the kernel queue accepts tiny chunks intermittently, and a
+-- megabyte-sized write() would sit in EAGAIN forever
+local CHUNK_OUT = 2048
+
+local function out_fd()
+  if tty_fd == nil then
+    local ok, fd = pcall(uv.fs_open, "/dev/tty", "w", 438)
+    tty_fd = (ok and type(fd) == "number" and fd) or false
+  end
+  return tty_fd or 1
+end
+
+local function write_step()
+  if pumping or #write_queue == 0 then
+    return
+  end
+  pumping = true
+  local wait = 0
+  local s = write_queue[1]
+  local ok, written, err = pcall(uv.fs_write, out_fd(), s, -1)
+  if ok and written == #s then
+    table.remove(write_queue, 1)
+    write_retries = 0
+  elseif ok and type(written) == "number" and written > 0 then
+    write_queue[1] = s:sub(written + 1)
+    write_retries = 0
+  else
+    -- EAGAIN / queue full ("EAGAIN: resource temporarily unavailable"):
+    -- retry from the event loop, the terminal drains asynchronously.  A
+    -- hard error drops the chunk instead of spinning forever.
+    local msg = (not ok) and tostring(written) or tostring(err or "")
+    if msg:find("EAGAIN", 1, true) or msg:find("EWOULDBLOCK", 1, true) then
+      write_retries = write_retries + 1
+      if write_retries > 60000 then
+        table.remove(write_queue, 1) -- terminal not accepting: give up
+        write_retries = 0
+      end
+      wait = 1
+    else
+      table.remove(write_queue, 1)
+      write_retries = 0
+    end
+  end
+  pumping = false
+  if #write_queue > 0 then
+    vim.defer_fn(write_step, wait)
+  end
+end
+
+local function raw_out(data)
+  local pos = 1
+  while pos <= #data do
+    write_queue[#write_queue + 1] = data:sub(pos, pos + CHUNK_OUT - 1)
+    pos = pos + CHUNK_OUT
+  end
+  write_step()
+end
+
+M._emit = raw_out
+
+-- ---------------------------------------------------------------------------
+-- cell size (CSI 16t query via a short-lived child process)
+-- ---------------------------------------------------------------------------
+-- Why a child process: nvim's TUI consumes terminal query responses (CSI 16t)
+-- in its own input parser – they never reach vim.on_key handlers.  But while
+-- Lua blocks inside io.popen's read, nvim's event loop is suspended and stops
+-- reading the tty, so a child can query /dev/tty (or stdin) and read the
+-- response without racing nvim for the input queue.  The round trip is a few
+-- ms; the child gives up after 1 s (only reached when the terminal does not
+-- answer at all) and we fall back to a default.  The result is cached until
+-- :resize.
+local cell_cache = nil
+
+-- The query is retried once when no response arrives: terminals answer every
+-- query, and multiplexers (zellij) occasionally drop the first response while
+-- they are busy writing screen updates.  Both attempts happen inside the same
+-- io.popen block, so the event loop stays suspended the whole time.
+--
+-- timeout --foreground is essential: plain `timeout` puts the child into a
+-- new process group, and a background process reading the tty is SIGTTIN-
+-- stopped – dd would hang until timeout kills it and the query would ALWAYS
+-- come up empty (1.2 s of dead time per session, wrong cell size afterwards).
+local function query_cmd(read_fd, send)
+  local dd = 'timeout --foreground 0.6 dd bs=64 count=1 2>/dev/null ' .. read_fd
+  return send .. '; o=$(' .. dd .. ' | od -An -tu1); '
+    .. 'if [ -z "$o" ]; then ' .. send .. '; o=$(' .. dd .. ' | od -An -tu1); fi; '
+    .. 'printf "%s\\n" "$o"'
+end
+
+local Q_TTY = query_cmd('</dev/tty', 'printf "\\033[16t" >/dev/tty 2>/dev/null')
+
+-- io.popen("r") redirects the child's stdout to the pipe, so the query must
+-- go out via stderr (inherited = the tty).  nvim's stdin carries the
+-- O_NONBLOCK flag of the TUI's uv handle, so the child reopens the tty by
+-- name (fresh fd, blocking) before reading the response.
+local Q_STDIN = 'p=$(tty 2>/dev/null); '
+  .. query_cmd('< "$p"', 'printf "\\033[16t" >&2')
+
+function M.cell_size()
+  if M._cell_override then
+    return M._cell_override
+  end
+  if cell_cache then
+    return cell_cache
+  end
+  cell_cache = M._query_cell() or { 10, 20 }
+  return cell_cache
+end
+
+function M._query_cell()
+  local ok, tty = pcall(io.open, "/dev/tty", "r+")
+  if ok and tty then
+    tty:close()
+  else
+    tty = nil
+  end
+  -- without a tty there must at least be an attached TUI, else we would
+  -- steal input from whatever terminal we were started from (headless)
+  if not tty and #api.nvim_list_uis() == 0 then
+    return nil
+  end
+  local f = io.popen(tty and Q_TTY or Q_STDIN, "r")
+  if not f then
+    return nil
+  end
+  local out = f:read("*a") or ""
+  f:close()
+  M._q_raw = out -- test hook: raw od output of the cell query
+  -- od -tu1 gives the response as decimal byte values; decode
+  -- ESC [ 6 ; <height> ; <width> t  (27 91 54 59 ... 59 ... 116)
+  local nums = {}
+  for n in out:gmatch("%d+") do
+    nums[#nums + 1] = tonumber(n)
+  end
+  for i = 1, #nums - 2 do
+    if nums[i] == 54 and nums[i + 1] == 59 then -- "6;"
+      local j, h = i + 2, 0
+      while j <= #nums and nums[j] >= 48 and nums[j] <= 57 do
+        h = h * 10 + nums[j] - 48
+        j = j + 1
+      end
+      if j <= #nums and nums[j] == 59 then -- ";"
+        j = j + 1
+        local w = 0
+        while j <= #nums and nums[j] >= 48 and nums[j] <= 57 do
+          w = w * 10 + nums[j] - 48
+          j = j + 1
+        end
+        if j <= #nums and nums[j] == 116 and h > 0 and w > 0 then
+          return { w, h }
+        end
+      end
+    end
+  end
+  return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- kitty graphics: transmit (chunked base64) / place / delete
+-- ---------------------------------------------------------------------------
+local CHUNK = 4096
+
+-- returns the full escape sequence for transmitting a PNG (testable)
+function M.transmit(id, png)
+  local enc = b64(png)
+  local n = math.max(1, math.ceil(#enc / CHUNK))
+  local parts = {}
+  for i = 1, n do
+    local chunk = enc:sub((i - 1) * CHUNK + 1, i * CHUNK)
+    local m = (i < n) and 1 or 0
+    local params
+    if i == 1 then
+      params = ("a=t,f=100,i=%d,q=1,m=%d"):format(id, m)
+    else
+      params = ("q=1,m=%d"):format(m)
+    end
+    parts[i] = gcmd(params, chunk)
+  end
+  return table.concat(parts)
+end
+
+function M.kitty_delete_all()
+  M._emit(gcmd("a=d,d=A,q=1"))
+end
+
+function M.kitty_delete_placements()
+  M._emit(gcmd("a=p,d=A,q=1"))
+end
+
+-- screen cell (1-based row/col in screen coordinates, tabline included –
+-- win_screenpos() documents that the first window sits at row 2 when a
+-- tabline is shown, so screen rows map 1:1 onto terminal rows)
+local function cursor_cell()
+  local pos = fn.screenpos(0, fn.line("."), fn.col("."))
+  if pos.row and pos.row > 0 then
+    return pos.row, pos.col
+  end
+  return nil
+end
+
+-- build the escape sequence that places image id so that its top-left
+-- pixel lands at (x, y) in terminal pixels.  The terminal places at the
+-- *cursor position*, so: move the cursor (CUP), place with C=1 (no cursor
+-- movement by the placement), then move the cursor back to where nvim
+-- thinks it is.  cols/rows (raster images) additionally scale the image to
+-- that many screen cells (kitty c=/r=).
+function M._place_seq(id, x, y, cols, rows)
+  local cw, chh = unpack(M.cell_size())
+  x = math.max(0, math.floor(x + 0.5))
+  y = math.max(0, math.floor(y + 0.5))
+  local col0 = math.floor(x / cw) + 1
+  local row0 = math.floor(y / chh) + 1
+  local X = x - (col0 - 1) * cw
+  local Y = y - (row0 - 1) * chh
+  local params = ("a=p,i=%d,q=1,C=1,X=%d,Y=%d"):format(id, X, Y)
+  if cols and rows and cols > 1 and rows > 1 then
+    params = params .. (",c=%d,r=%d"):format(cols, rows)
+  end
+  local out = {}
+  local cr, cc = cursor_cell()
+  if cr then
+    out[#out + 1] = string.format("\27[%d;%dH", row0, col0)
+  end
+  out[#out + 1] = gcmd(params)
+  if cr then
+    out[#out + 1] = string.format("\27[%d;%dH", cr, cc)
+  end
+  return table.concat(out)
+end
+
+local delete_all_seq = function()
+  return gcmd("a=d,d=A,q=1")
+end
+
+local delete_placements_seq = function()
+  return gcmd("a=p,d=A,q=1")
+end
+
+function M.kitty_delete_all()
+  M._emit(delete_all_seq())
+end
+
+function M.kitty_delete_placements()
+  M._emit(delete_placements_seq())
+end
+
+-- ---------------------------------------------------------------------------
+-- geometry (pure helpers, injectable for tests)
+-- ---------------------------------------------------------------------------
+local MARGIN_CELLS = 1
+
+-- current window's pixel rect on the terminal
+function M._window_px()
+  local cw, chh = unpack(M.cell_size())
+  local pos = api.nvim_win_get_position(0)
+  return pos[2] * cw, pos[1] * chh,
+    api.nvim_win_get_width(0) * cw, api.nvim_win_get_height(0) * chh
+end
+
+-- corner idx (0..3: UR, LR, LL, UL) for an image of w×h px inside win.
+-- Index 0 is the default (upper RIGHT); cycle order UR → LR → LL → UL.
+function M._corner_pos(idx, w, h, win, cellw, cellh)
+  local m = cellw * MARGIN_CELLS
+  local mv = cellh * MARGIN_CELLS
+  local xs = { win.x + m, win.x + win.w - w - m }
+  local ys = { win.y + mv, win.y + win.h - h - mv }
+  local i = idx % 4
+  local x = (i <= 1) and xs[2] or xs[1]          -- UR,LR right; LL,UL left
+  local y = (i == 0 or i == 3) and ys[1] or ys[2] -- UR,UL top; LR,LL bottom
+  -- keep the start cell inside the window even for oversized images
+  x = math.min(math.max(x, win.x + m), win.x + win.w - cellw)
+  y = math.min(math.max(y, win.y + mv), win.y + win.h - cellh)
+  return x, y
+end
+
+-- pixels per LaTeX point: one 12pt em is drawn one cell tall
+local function px_per_pt()
+  return M.cell_size()[2] / 12
+end
+
+-- scale factor to fit wpt×hpt (points) into avail×avail px
+function M._fit_scale(wpt, hpt, ppp, availw, availh)
+  local s = math.min(availw / (wpt * ppp), availh / (hpt * ppp))
+  return math.max(s, 0.01)
+end
+
+-- ---------------------------------------------------------------------------
+-- extraction: math under the cursor
+-- ---------------------------------------------------------------------------
+local MATH_ENVS = {
+  ["equation"] = 1, ["align"] = 1, ["alignat"] = 1, ["gather"] = 1,
+  ["multline"] = 1, ["flalign"] = 1, ["eqnarray"] = 1, ["displaymath"] = 1,
+  ["math"] = 1, ["cases"] = 1, ["split"] = 1, ["aligned"] = 1,
+  ["gathered"] = 1, ["alignedat"] = 1, ["array"] = 1, ["matrix"] = 1,
+  ["pmatrix"] = 1, ["bmatrix"] = 1, ["vmatrix"] = 1, ["Bmatrix"] = 1,
+  ["Vmatrix"] = 1, ["smallmatrix"] = 1, ["subequations"] = 1, ["cd"] = 1,
+  ["tikzpicture"] = 1,
+}
+
+-- \begin{env} ... \end{env} around the cursor (searches upward for the
+-- closest opening whose matching closing is at/after the cursor)
+function M._find_env(lines, lnum, col)
+  for l = lnum, 1, -1 do
+    local line = lines[l]
+    local limit = (l == lnum) and col or #line
+    local bs, be, name, pos = nil, nil, nil, 1
+    while true do
+      local s, e, n = line:find("\\begin%{([%w*]+)%}", pos)
+      if not s or s > limit then
+        break
+      end
+      bs, be, name, pos = s, e, n, e + 1
+    end
+    if bs and MATH_ENVS[name] then
+      -- find the matching \end{name} from the opening onwards
+      local end_line, end_s, end_e = nil, nil, nil
+      local ml, mpos = l, be + 1
+      while ml <= #lines do
+        local s2, e2 = lines[ml]:find("\\end%{" .. name:gsub("%*", "%%*") .. "%}", mpos)
+        if s2 then
+          end_line, end_s, end_e = ml, s2, e2
+          break
+        end
+        ml, mpos = ml + 1, 1
+      end
+      local inside = end_line ~= nil
+        and ((l < lnum) or (bs <= col))          -- opening at/before cursor
+        and ((end_line > lnum)                   -- closing after the cursor line
+          or (end_line == lnum and end_s >= col)) -- or after the cursor column
+      if inside then
+        local parts
+        if end_line == l then
+          parts = { line:sub(be + 1, end_s - 1) }
+        else
+          parts = { line:sub(be + 1) }
+          for m = l + 1, end_line - 1 do
+            parts[#parts + 1] = lines[m]
+          end
+          parts[#parts + 1] = lines[end_line]:sub(1, end_s - 1)
+        end
+        return { code = table.concat(parts, "\n"), env = name }
+      end
+      -- opening found but cursor outside it → keep searching upward
+    end
+  end
+  return nil
+end
+
+-- a (multi-line) delimited block around the cursor, e.g. "$$" or "$"
+function M._find_delim_block(lines, lnum, col, marker)
+  local len = #marker
+  local parity, open = false, nil
+  for l = 1, lnum do
+    local limit = (l == lnum) and col or #lines[l]
+    local pos = 1
+    while true do
+      local s, e = lines[l]:find(marker, pos, true)
+      if not s or s > limit then
+        break
+      end
+      if parity then
+        parity = false
+      else
+        parity = true
+        open = { l = l, after = e + 1 }
+      end
+      pos = e + 1
+    end
+  end
+  if not parity then
+    return nil
+  end
+  -- closing marker from the cursor onwards
+  local close, l, pos = nil, lnum, col + 1
+  while l <= #lines do
+    local s, e = lines[l]:find(marker, pos, true)
+    if not s then
+      l, pos = l + 1, 1
+    elseif open.l == l and e < open.after then
+      pos = e + 1 -- same marker we opened with
+    else
+      close = { l = l, before = s - 1 }
+      break
+    end
+  end
+  if not close then
+    return nil
+  end
+  local parts
+  if open.l == close.l then
+    parts = { lines[open.l]:sub(open.after, close.before) }
+  else
+    parts = { lines[open.l]:sub(open.after) }
+    for m = open.l + 1, close.l - 1 do
+      parts[#parts + 1] = lines[m]
+    end
+    parts[#parts + 1] = lines[close.l]:sub(1, close.before)
+  end
+  return { code = table.concat(parts, "\n") }
+end
+
+-- single-line $...$, \(...\), \[...\] containing the cursor column
+function M._find_inline(line, col)
+  if not line then
+    return nil
+  end
+  local spans = {}
+  -- $ pairs (skipping \$)
+  local dollars, pos = {}, 1
+  while true do
+    local s = line:find("$", pos, true)
+    if not s then
+      break
+    end
+    if line:sub(s - 1, s - 1) ~= "\\" then
+      dollars[#dollars + 1] = s
+    end
+    pos = s + 1
+  end
+  for k = 1, #dollars - 1, 2 do
+    spans[#spans + 1] = { dollars[k], dollars[k + 1], 1, "$" }
+  end
+  -- \(...\) and \[...\]
+  for _, pair in ipairs({ { "\\(", "\\)" }, { "\\[", "\\]" } }) do
+    local p = 1
+    while true do
+      local s = line:find(pair[1], p, true)
+      if not s then
+        break
+      end
+      local e = line:find(pair[2], s + 2, true)
+      if e then
+        spans[#spans + 1] = { s, e, 2, pair[1] }
+        p = e + 1
+      else
+        p = s + 1
+      end
+    end
+  end
+  for _, sp in ipairs(spans) do
+    -- col == sp[2]+1 catches "just finished typing the formula"
+    if col >= sp[1] and col <= sp[2] + 1 then
+      local inner = line:sub(sp[1] + sp[3], sp[2] - 1)
+      if inner ~= "" and not inner:find("%$") then
+        return inner, sp[4]
+      end
+    end
+  end
+  return nil
+end
+
+-- inlined from ~/conf/tex/replace-combining.sh
+local COMBINING = {
+  ["⃗"] = "vec", ["̲"] = "ul", ["̅"] = "ol",
+  ["̂"] = "hat", ["̇"] = "dot", ["̈"] = "ddot", ["̃"] = "tilde",
+}
+function M._apply_combining(s)
+  for cc, cmd in pairs(COMBINING) do
+    s = s:gsub("(.)" .. cc, "\\" .. cmd .. "{%1}")
+  end
+  return s
+end
+
+-- ---------------------------------------------------------------------------
+-- extraction: python / julia expression → LaTeX
+-- ---------------------------------------------------------------------------
+local GREEK = {
+  "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta",
+  "eta", "theta", "vartheta", "iota", "kappa", "lambda", "mu", "nu",
+  "xi", "pi", "rho", "sigma", "tau", "upsilon", "phi", "varphi", "chi",
+  "psi", "omega", "Gamma", "Delta", "Theta", "Lambda", "Xi", "Pi",
+  "Sigma", "Upsilon", "Phi", "Psi", "Omega",
+}
+local FUNCS = {
+  "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh",
+  "tanh", "asinh", "acosh", "atanh", "exp", "log", "ln", "log2", "log10",
+  "min", "max", "det", "sum", "prod", "gcd", "lcm",
+}
+
+function M._expr_to_latex(line)
+  local s = (line or ""):match("^%s*(.-)%s*$")
+  -- strip REPL prompts
+  s = s:gsub("^In %[[%d]+%]:%s*", "")
+  s = s:gsub("^%.%.%.%s*", "")
+  s = s:gsub("^>>>%s*", "")
+  s = s:gsub("^julia>%s*", "")
+  if s == "" or s:match("^#") then
+    return nil
+  end
+  -- only "mathy" lines (operator / digit / known name) to avoid garbage
+  local signal = s:match("[%d%^%*_%+=/%(%)%%]") ~= nil
+  if not signal then
+    for _, w in ipairs({
+      "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
+      "iota", "kappa", "lambda", "mu", "nu", "xi", "pi", "rho", "sigma",
+      "tau", "phi", "chi", "psi", "omega", "sqrt", "sin", "cos", "tan",
+      "exp", "log", "ln", "abs", "det", "min", "max", "sum",
+    }) do
+      if s:find("%f[%a]" .. w .. "%f[%A]") then
+        signal = true
+        break
+      end
+    end
+  end
+  if not signal then
+    return nil
+  end
+  -- unicode operators (julia)
+  for k, v in pairs({
+    ["√"] = "\\sqrt ", ["π"] = "\\pi ", ["≈"] = "\\approx ",
+    ["≤"] = "\\leq ", ["≥"] = "\\geq ", ["≠"] = "\\neq ",
+    ["±"] = "\\pm ", ["·"] = "\\cdot ", ["×"] = "\\times ",
+    ["∞"] = "\\infty ", ["∈"] = "\\in ", ["∑"] = "\\sum ",
+    ["∏"] = "\\prod ", ["∂"] = "\\partial ",
+  }) do
+    s = s:gsub(k, v)
+  end
+  -- x**(n+1) → x^{n+1}, x**2 → x^{2}
+  s = s:gsub("%*%*%b()", function(m)
+    return "^{" .. m:sub(4, -2) .. "}"
+  end)
+  s = s:gsub("%*%*([%w%.]+)", "^{%1}")
+  -- sqrt(x) → \sqrt{x}, abs(x) → |x|
+  s = s:gsub("sqrt%s*%b()", function(m)
+    return "\\sqrt{" .. m:sub(m:find("%(") + 1, -2) .. "}"
+  end)
+  s = s:gsub("abs%s*%b()", function(m)
+    return "|" .. m:sub(m:find("%(") + 1, -2) .. "|"
+  end)
+  -- julia subscript call syntax x_(i,j) → x_{i,j}
+  s = s:gsub("_%b()", function(m)
+    return "_{" .. m:sub(3, -2) .. "}"
+  end)
+  -- greek names → \name (word-bounded, so "pi" in "spin" is untouched)
+  for _, name in ipairs(GREEK) do
+    s = s:gsub("%f[%a]" .. name .. "%f[%A]", "\\" .. name .. " ")
+  end
+  -- function names → \name
+  for _, name in ipairs(FUNCS) do
+    s = s:gsub("%f[%a]" .. name .. "%f[%A]", "\\" .. name)
+  end
+  -- relations
+  s = s:gsub("!=", "\\neq ")
+  s = s:gsub("<=", "\\le ")
+  s = s:gsub(">=", "\\ge ")
+  s = s:gsub("'", "^{\\prime}")
+  -- remaining * → \cdot
+  s = s:gsub("%*", "\\cdot ")
+  return s
+end
+
+-- ---------------------------------------------------------------------------
+-- extraction: CSV / TSV → tabular document
+-- ---------------------------------------------------------------------------
+local function parse_delim(text, sep)
+  if #text > 200000 then
+    text = text:sub(1, 200000)
+  end
+  local rows, field, row, inq = {}, "", {}, false
+  local i = 1
+  while i <= #text do
+    local c = text:sub(i, i)
+    if inq then
+      if c == '"' then
+        if text:sub(i + 1, i + 1) == '"' then
+          field = field .. '"'
+          i = i + 1
+        else
+          inq = false
+        end
+      else
+        field = field .. c
+      end
+    elseif c == '"' then
+      inq = true
+    elseif c == sep then
+      row[#row + 1] = field
+      field = ""
+    elseif c == "\r" then
+      -- ignore
+    elseif c == "\n" then
+      row[#row + 1] = field
+      field = ""
+      if #row > 1 or (row[1] and row[1] ~= "") then
+        rows[#rows + 1] = row
+      end
+      row = {}
+    else
+      field = field .. c
+    end
+    i = i + 1
+  end
+  row[#row + 1] = field
+  if #row > 1 or (row[1] and row[1] ~= "") then
+    rows[#rows + 1] = row
+  end
+  return rows
+end
+
+local function latex_escape(s)
+  return (s:gsub("[\\&%%$#_{}]", "\\%0"))
+end
+
+function M._table_document(text, sep)
+  local rows = parse_delim(text, sep)
+  if #rows == 0 then
+    return nil
+  end
+  local ncol = 1
+  for _, r in ipairs(rows) do
+    ncol = math.max(ncol, #r)
+  end
+  local parts = {
+    "\\documentclass[preview,border=2pt]{standalone}",
+    "\\usepackage{amsmath}",
+    "\\begin{document}",
+    "\\small",
+    "\\begin{tabular}{|" .. ("l|"):rep(ncol) .. "}",
+    "\\hline",
+  }
+  for i, r in ipairs(rows) do
+    local cells = {}
+    for c = 1, ncol do
+      local v = latex_escape(r[c] or "")
+      if i == 1 then
+        v = "\\textbf{" .. v .. "}"
+      end
+      cells[#cells + 1] = v
+    end
+    parts[#parts + 1] = table.concat(cells, " & ") .. " \\\\"
+    parts[#parts + 1] = "\\hline"
+  end
+  parts[#parts + 1] = "\\end{tabular}"
+  parts[#parts + 1] = "\\end{document}"
+  return table.concat(parts, "\n")
+end
+
+-- ---------------------------------------------------------------------------
+-- documents
+-- ---------------------------------------------------------------------------
+local function texdir()
+  return vim.fn.expand(gvar("texdir", "~/conf/tex"))
+end
+
+function M._latex_document(code, opts)
+  opts = opts or {}
+  local classopts = opts.tikz and "preview,tikz" or "preview,varwidth"
+  local pre = {
+    "\\documentclass[" .. classopts .. "]{standalone}",
+    "\\usepackage{amsmath}",
+    "\\usepackage{amssymb}",
+    "\\usepackage{greek}",
+    "\\usepackage{upgreek}",
+  }
+  local extra = gvar("preamble", nil)
+  if extra then
+    for _, l in ipairs(vim.split(extra, "\n")) do
+      if l ~= "" then
+        pre[#pre + 1] = l
+      end
+    end
+  end
+  if opts.tikz and not opts.minimal then
+    pre[#pre + 1] = "\\input{" .. texdir() .. "/tikz.tex}"
+  end
+  pre[#pre + 1] = "\\begin{document}"
+  pre[#pre + 1] = code
+  pre[#pre + 1] = "\\end{document}"
+  return table.concat(pre, "\n")
+end
+
+function M._typst_document(code)
+  return table.concat({
+    "#set page(width: auto, height: auto, margin: 4pt)",
+    "$ " .. code .. " $",
+  }, "\n")
+end
+
+-- ---------------------------------------------------------------------------
+-- subject detection (what is under the cursor?)
+-- ---------------------------------------------------------------------------
+local RASTER_EXT = { png = 1, jpg = 1, jpeg = 1, gif = 1, webp = 1, bmp = 1 }
+
+function M.subject()
+  -- 1. file path under the cursor
+  local ok, path = pcall(fn.expand, "<cfile>")
+  if ok and path and path ~= "" and not path:find("%c") then
+    local ext = (path:match("%.(%w+)$") or ""):lower()
+    if fn.filereadable(path) == 1 then
+      if RASTER_EXT[ext] then
+        return { kind = "raster", path = path }
+      elseif ext == "svg" then
+        return { kind = "svg", path = path }
+      elseif ext == "pdf" then
+        return { kind = "pdffile", path = path }
+      elseif ext == "csv" or ext == "tsv" then
+        local text = table.concat(fn.readfile(path), "\n")
+        return { kind = "table", text = text, sep = (ext == "tsv") and "\t" or "," }
+      end
+    end
+  end
+  -- 2. math under the cursor
+  local lines = api.nvim_buf_get_lines(0, 0, -1, false)
+  local lnum, col = fn.line("."), fn.col(".")
+  local ft = vim.bo.filetype
+  if ft == "typst" then
+    local m = M._find_delim_block(lines, lnum, col, "$")
+    if m then
+      return { kind = "typst", code = M._apply_combining(trim(m.code)) }
+    end
+  elseif ft == "python" or ft == "julia" then
+    local code = M._expr_to_latex(lines[lnum] or "")
+    if code then
+      return { kind = "latex", code = "$" .. code .. "$" }
+    end
+  else
+    local m = M._find_env(lines, lnum, col)
+    if not m then
+      m = M._find_delim_block(lines, lnum, col, "$$")
+      if m then
+        m.disp = true
+      end
+    end
+    if not m then
+      local inner, open = M._find_inline(lines[lnum] or "", col)
+      if inner then
+        m = { code = inner, disp = open == "\\[" }
+      end
+    end
+    if m then
+      local inner = M._apply_combining(trim(m.code))
+      local code
+      if m.env then
+        code = "\\begin{" .. m.env .. "}\n" .. inner .. "\n\\end{" .. m.env .. "}"
+      elseif m.disp then
+        code = "\\[\n" .. inner .. "\n\\]"
+      else
+        code = "$" .. inner .. "$"
+      end
+      return {
+        kind = "latex",
+        code = code,
+        tikz = (m.env == "tikzpicture") or (m.code:find("tikzpicture", 1, true) ~= nil),
+      }
+    end
+  end
+  return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- async job runner (only the latest request proceeds)
+-- ---------------------------------------------------------------------------
+M._seq = 0
+
+local function latest()
+  M._seq = M._seq + 1
+  return M._seq
+end
+
+local function run(cmd, seq, cb)
+  local opts = { text = true, timeout = gvar("timeout", 15) * 1000 }
+  local ok, res = pcall(vim.system, cmd, opts, function(r)
+    -- vim.system callbacks run in a fast event context; the completion
+    -- chain needs window/screen APIs → defer to the main loop
+    vim.schedule(function()
+      if seq == M._seq then
+        cb(r)
+      end
+    end)
+  end)
+  if not ok then
+    cb(nil, tostring(res))
+  end
+end
+
+local function res_ok(res)
+  return res ~= nil and res.code == 0
+end
+
+-- ---------------------------------------------------------------------------
+-- tmpdir
+-- ---------------------------------------------------------------------------
+local tmpdir_path = nil
+local function tmpdir()
+  if not tmpdir_path then
+    tmpdir_path = fn.tempname() .. "-mathpreview"
+    fn.mkdir(tmpdir_path, "p")
+  end
+  M._tmpdir_path = tmpdir_path -- exposed for tests
+  return tmpdir_path
+end
+
+-- ---------------------------------------------------------------------------
+-- render pipeline
+-- ---------------------------------------------------------------------------
+-- pdf → [bbox for full mode] → gs -sDEVICE=pngalpha at the density that
+-- matches the display size → composite over the semi-white backdrop → png.
+-- Runs on the *cached* pdf for zoom changes, so re-renders skip LaTeX.
+local function pdf_to_png(pdf, mode, seq, cb)
+  local dir = tmpdir()
+  local png = dir .. "/out.png"
+  local bgpng = dir .. "/out_bg.png"
+
+  -- composite the transparent pngalpha output over a white backdrop at
+  -- g:mathpreview_bg_alpha opacity (0 = skip, fully transparent background)
+  local function finish(w, h)
+    local a = bg_alpha()
+    local src = png
+    if a > 0 then
+      run({
+        "convert", "-size", ("%dx%d"):format(w, h),
+        ("xc:rgba(255,255,255,%g)"):format(a),
+        png, "-compose", "over", "-composite", bgpng,
+      }, seq, function(res)
+        if res_ok(res) then
+          local d = readfile(bgpng)
+          local w2, h2
+          if d then w2, h2 = png_dims(d) end
+          if d and w2 then
+            src = bgpng
+            w, h = w2, h2
+          end
+        end
+        local data = readfile(src)
+        if data then
+          cb(data, w, h)
+        else
+          cb(nil, "gs produced no png")
+        end
+      end)
+      return
+    end
+    local data = readfile(src)
+    if data then
+      cb(data, w, h)
+    else
+      cb(nil, "gs produced no png")
+    end
+  end
+
+  local function to_png(density, refit)
+    density = math.min(math.max(density, 36), 2400)
+    run({
+      "gs", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sDEVICE=pngalpha",
+      "-r" .. string.format("%.2f", density),
+      "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4",
+      "-sOutputFile=" .. png, pdf,
+    }, seq, function(res)
+      if not res_ok(res) then
+        cb(nil, "ghostscript failed (code " .. tostring(res and res.code) .. ")")
+        return
+      end
+      local data = readfile(png)
+      local w, h
+      if data then w, h = png_dims(data) end
+      if not w then
+        cb(nil, "gs produced an invalid png")
+        return
+      end
+      if refit and mode == "full" then
+        -- gs may round the size slightly beyond the window: render once
+        -- more at a lower density so fullscreen really fits
+        local _, _, ww, wh = M._window_px()
+        local cw, chh = unpack(M.cell_size())
+        local availw = ww - 2 * cw * MARGIN_CELLS
+        local availh = wh - 2 * chh * MARGIN_CELLS
+        if w > availw or h > availh then
+          to_png(density * math.min(availw / w, availh / h), false)
+          return
+        end
+      end
+      finish(w, h)
+    end)
+  end
+
+  local ppp = px_per_pt()
+  if mode == "full" then
+    run({ "gs", "-dBATCH", "-dNOPAUSE", "-sDEVICE=bbox", pdf }, seq, function(res)
+      local out = res and ((res.stdout or "") .. (res.stderr or "")) or ""
+      local x0, y0, x1, y1 = out:match("HiResBoundingBox:%s*(%-?[%.%d]+)%s+(%-?[%.%d]+)%s+(%-?[%.%d]+)%s+(%-?[%.%d]+)")
+      local density
+      if x0 then
+        local wpt = tonumber(x1) - tonumber(x0) + 2
+        local hpt = tonumber(y1) - tonumber(y0) + 2
+        local wx, _, ww, wh = M._window_px()
+        local cw, chh = unpack(M.cell_size())
+        density = 72 * ppp * M._fit_scale(wpt, hpt, ppp,
+          ww - 2 * cw * MARGIN_CELLS, wh - 2 * chh * MARGIN_CELLS)
+      else
+        -- bbox failed: fall back to natural size
+        density = 72 * ppp
+      end
+      to_png(density, true)
+    end)
+  else
+    to_png(72 * ppp * cur_zoom(), false)
+  end
+end
+
+-- vector: compile (or existing pdf) → pdf_to_png
+local function render_vector(subject, mode, seq, cb)
+  local dir = tmpdir()
+  local pdf = dir .. "/out.pdf"
+
+  if subject.kind == "pdffile" then
+    -- the pdf file itself under the cursor: render it directly (and cache
+    -- its path for zoom re-renders)
+    local src = subject.path
+    pdf_to_png(src, mode, seq, function(data, w, h)
+      cb(data, w, h, { pdf = src })
+    end)
+    return
+  end
+  -- clear previous outputs so a failed compile can't fall back to the
+  -- previous run's pdf/png (the tmpdir is reused)
+  os.remove(pdf)
+  os.remove(dir .. "/out.png")
+  os.remove(dir .. "/out_bg.png")
+  local src, cmd
+  if subject.kind == "latex" then
+    local doc = M._latex_document(subject.code,
+      { tikz = subject.tikz, minimal = subject.minimal })
+    local tex = dir .. "/out.tex"
+    local f = io.open(tex, "w")
+    f:write(doc)
+    f:close()
+    cmd = {
+      "env", "TEXINPUTS=" .. texdir() .. ":",
+      "xelatex", "-interaction=nonstopmode", "-halt-on-error",
+      "-output-directory=" .. dir, tex,
+    }
+  elseif subject.kind == "typst" then
+    local typ = dir .. "/out.typ"
+    local f = io.open(typ, "w")
+    f:write(M._typst_document(subject.code))
+    f:close()
+    cmd = { "typst", "compile", "--format", "pdf", typ, pdf }
+  elseif subject.kind == "table" then
+    local doc = M._table_document(subject.text, subject.sep)
+    if not doc then
+      cb(nil, "empty table")
+      return
+    end
+    local tex = dir .. "/out.tex"
+    local f = io.open(tex, "w")
+    f:write(doc)
+    f:close()
+    cmd = {
+      "env", "TEXINPUTS=" .. texdir() .. ":",
+      "xelatex", "-interaction=nonstopmode", "-halt-on-error",
+      "-output-directory=" .. dir, tex,
+    }
+  else
+    cb(nil, "unknown subject kind " .. tostring(subject.kind))
+    return
+  end
+
+  run(cmd, seq, function(res)
+    local have = fn.filereadable(pdf) == 1
+    if res_ok(res) and have then
+      pdf_to_png(pdf, mode, seq, function(data, w, h)
+        cb(data, w, h, { pdf = pdf })
+      end)
+      return
+    end
+    -- xelatex may still produce a usable pdf despite a non-zero exit
+    if have and subject.kind ~= "typst" then
+      pdf_to_png(pdf, mode, seq, function(data, w, h)
+        cb(data, w, h, { pdf = pdf })
+      end)
+      return
+    end
+    -- one retry with a minimal preamble (greek/tikz extras can fail)
+    if not subject.minimal and subject.kind == "latex" then
+      subject.minimal = true
+      render_vector(subject, mode, seq, cb)
+      return
+    end
+    local why = res and ("exit code " .. tostring(res.code)) or "spawn failed"
+    if res and res.code == 124 then
+      why = "timed out"
+    end
+    cb(nil, "compile failed (" .. why .. "), log: " .. dir .. "/out.log")
+  end)
+end
+
+-- raster / svg: dimensions → display size (raster_scale × zoom, clamped to
+-- fit the window) → png.  Upscaling is done by the terminal via the kitty
+-- c=/r= placement parameters; downscaling by convert (fewer bytes to
+-- transmit, better filtering).
+-- displayed footprint in screen cells so c=/r= land on whole cells
+function M._raster_display(w, h, mode)
+  local _, _, ww, wh = M._window_px()
+  local cw, chh = unpack(M.cell_size())
+  local availw = ww - 2 * cw * MARGIN_CELLS
+  local availh = wh - 2 * chh * MARGIN_CELLS
+  local scale
+  if mode == "full" then
+    scale = math.min(availw / w, availh / h)
+  else
+    scale = raster_scale() * cur_zoom()
+    if w * scale > availw or h * scale > availh then
+      scale = math.min(availw / w, availh / h)
+    end
+  end
+  local cols = math.max(1, math.floor(w * scale / cw + 0.5))
+  local rows = math.max(1, math.floor(h * scale / chh + 0.5))
+  cols = math.min(cols, math.max(1, math.floor(availw / cw + 0.5)))
+  rows = math.min(rows, math.max(1, math.floor(availh / chh + 0.5)))
+  return cols * cw, rows * chh, cols, rows
+end
+
+local function render_raster(subject, mode, seq, cb)
+  local path = subject.path
+
+  -- convert any non-PNG source to PNG (kitty f=100 needs PNG)
+  local function as_png(src, src_data, on_data)
+    if is_png(src_data) then
+      on_data(src_data)
+      return
+    end
+    local out = tmpdir() .. "/out.png"
+    run({ "convert", src, out }, seq, function(res)
+      if not res_ok(res) then
+        cb(nil, "convert failed")
+        return
+      end
+      local data = readfile(out)
+      if not data then
+        cb(nil, "convert produced no png")
+        return
+      end
+      on_data(data)
+    end)
+  end
+
+  local function dims_known(w, h)
+    local dw, dh, cols, rows = M._raster_display(w, h, mode)
+    local cw, chh = unpack(M.cell_size())
+    local info = {
+      dw = dw, dh = dh, cols = cols, rows = rows,
+      center = (mode == "full"), nw = w, nh = h,
+    }
+
+    if subject.kind == "svg" then
+      -- render at the target display width: crisp vector scaling
+      local out = tmpdir() .. "/out.png"
+      run({ "rsvg-convert", "--keep-aspect-ratio", "-w", tostring(dw),
+        "-o", out, path }, seq, function(res)
+        if not res_ok(res) then
+          cb(nil, "rsvg-convert failed")
+          return
+        end
+        local data = readfile(out)
+        if not data then
+          cb(nil, "rsvg-convert produced no png")
+          return
+        end
+        local pw, ph = png_dims(data) or dw, dh
+        cb(data, pw, ph, info)
+      end)
+      return
+    end
+
+    if dw < w or dh < h then
+      -- display smaller than the source: downscale for real
+      local out = tmpdir() .. "/out.png"
+      run({ "convert", path, "-resize", ("%dx%d"):format(dw, dh), out }, seq, function(res)
+        if not res_ok(res) then
+          cb(nil, "convert failed")
+          return
+        end
+        local data = readfile(out)
+        if not data then
+          cb(nil, "convert produced no png")
+          return
+        end
+        local pw, ph = png_dims(data) or dw, dh
+        info.dw, info.dh = pw, ph
+        info.cols = math.max(1, math.ceil(pw / cw))
+        info.rows = math.max(1, math.ceil(ph / chh))
+        cb(data, pw, ph, info)
+      end)
+      return
+    end
+    -- 1:1 or upscaled: transmit at natural size, the terminal scales
+    as_png(path, readfile(path), function(data)
+      local pw, ph = png_dims(data) or w, h
+      cb(data, pw, ph, info)
+    end)
+  end
+
+  -- dimensions: PNG IHDR, else ImageMagick identify
+  local data = readfile(path)
+  if data then
+    local w, h = png_dims(data)
+    if w then
+      dims_known(w, h)
+      return
+    end
+  end
+  run({ "identify", "-format", "%w %h", path }, seq, function(res)
+    local w, h
+    if res and res.stdout then
+      w, h = res.stdout:match("(%d+)%s+(%d+)")
+    end
+    if not w then
+      cb(nil, "cannot determine image size")
+      return
+    end
+    dims_known(tonumber(w), tonumber(h))
+  end)
+end
+
+local function render(subject, mode, seq, cb)
+  if subject.kind == "raster" or subject.kind == "svg" then
+    render_raster(subject, mode, seq, cb)
+  else
+    render_vector(subject, mode, seq, cb)
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- instant icons: hourglass placeholder + failure bug, drawn with ImageMagick
+-- only (no LaTeX), generated once so they are ready before any render
+-- ---------------------------------------------------------------------------
+local icons = nil
+
+local ICON_HOURGLASS = {
+  "-size", "44x44", "xc:none",
+  "-fill", "#c8a020", "-stroke", "#6a5210", "-strokewidth", "2",
+  "-draw", "line 8,6 36,6", "-draw", "line 8,38 36,38",
+  "-draw", "polygon 10,8 34,8 22,23", "-draw", "polygon 10,36 34,36 22,23",
+  "-draw", "circle 22,34 22,33",
+}
+local ICON_BUG = {
+  "-size", "44x44", "xc:none",
+  "-fill", "#c04040", "-stroke", "#5a1a1a", "-strokewidth", "2",
+  "-draw", "ellipse 22,26 10,13 0,360", "-draw", "ellipse 22,14 5,6 0,360",
+  "-draw", "line 12,18 3,10", "-draw", "line 32,18 41,10",
+  "-draw", "line 13,22 3,20", "-draw", "line 31,22 41,20",
+  "-draw", "line 13,32 4,36", "-draw", "line 31,32 40,36",
+}
+-- idle Σ: dim gray chevron between two bars, shown when the cursor leaves
+-- a subject (so the previous preview does not linger forever)
+local ICON_SIGMA = {
+  "-size", "44x44", "xc:none",
+  "-fill", "none", "-stroke", "#8a92a0", "-strokewidth", "3",
+  "-draw", "polyline 12,8 34,8 14,22 34,36 12,36",
+}
+
+-- ids 1/2/4 are reserved for the icons, 3 for the error hint (real images
+-- start at 100)
+local function icon_def(id, args)
+  local path = tmpdir() .. ("/icon%d.png"):format(id)
+  -- NB: `unpack` must go last in a table constructor (Lua truncates it to
+  -- one value otherwise), so build the argv explicitly
+  local argv = { "convert" }
+  for _, a in ipairs(args) do
+    argv[#argv + 1] = a
+  end
+  argv[#argv + 1] = path
+  local ok = pcall(vim.fn.system, argv)
+  if not ok or vim.v.shell_error ~= 0 then
+    return nil
+  end
+  local data = readfile(path)
+  local w, h
+      if data then w, h = png_dims(data) end
+  if not data or not w then
+    return nil
+  end
+  return { id = id, png = data, w = w, h = h, shown = false }
+end
+
+function M._gen_icons()
+  if icons then
+    return
+  end
+  icons = {
+    hour = icon_def(1, ICON_HOURGLASS),
+    bug = icon_def(2, ICON_BUG),
+    sigma = icon_def(4, ICON_SIGMA),
+  }
+  M._icons = icons -- test hook
+end
+M._icons_reset = function() icons = nil end -- test hook
+
+local function reset_icon_flags()
+  if icons then
+    for _, k in ipairs({ "hour", "bug", "sigma" }) do
+      if icons[k] then
+        icons[k].shown = false
+      end
+    end
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- display
+-- ---------------------------------------------------------------------------
+M.state = nil
+M._id = 100
+M._corner = 0 -- session-global corner index: 0 UR, 1 LR, 2 LL, 3 UL
+
+local function next_id()
+  M._id = M._id + 1
+  return M._id
+end
+
+-- dedupe key for the state after a re-render (subject + current zoom)
+local function state_key(st)
+  local s = st.subject
+  return st.kind .. "\0"
+    .. (s and (s.code or s.path or s.text or "") or "")
+    .. "\0" .. cur_zoom()
+end
+
+-- where an image of dw×dh px goes for the given mode
+local function placement_pos(mode, center, dw, dh)
+  local wx, wy, ww, wh = M._window_px()
+  local cw, chh = unpack(M.cell_size())
+  if mode == "full" then
+    if center then
+      -- raster fullscreen: centered in the window
+      return wx + math.max(0, math.floor((ww - dw) / 2)),
+        wy + math.max(0, math.floor((wh - dh) / 2))
+    end
+    return wx + cw * MARGIN_CELLS, wy + chh * MARGIN_CELLS
+  end
+  return M._corner_pos(M._corner, dw, dh,
+    { x = wx, y = wy, w = ww, h = wh }, cw, chh)
+end
+
+-- re-place the current image (same id, data stays transmitted)
+local function place_state()
+  if not M.state then
+    return
+  end
+  local st = M.state
+  local x, y = placement_pos(st.mode, st.center, st.dw, st.dh)
+  M._visible = true
+  M._emit(delete_placements_seq()
+    .. M._place_seq(st.id, x, y, st.cols, st.rows))
+end
+
+-- show an instant icon (hourglass / bug / error hint) where the image will
+-- appear; one atomic write that leaves exactly one image visible
+local function show_icon(icon, mode, seq, opts)
+  opts = opts or {}
+  if seq ~= M._seq then
+    return
+  end
+  if not icon then
+    -- nothing available: at least drop the current placement so no stale
+    -- image keeps showing
+    M._visible = false
+    M._emit(delete_placements_seq())
+    return
+  end
+  local dw, dh = icon.w, icon.h
+  local st = M.state
+  if not opts.own_dims and st and st.dw and st.mode == mode then
+    dw, dh = st.dw, st.dh
+  end
+  local x, y = placement_pos(mode, nil, dw, dh)
+  local out = { delete_placements_seq() }
+  if opts.force_transmit or not icon.shown then
+    icon.shown = true
+    out[#out + 1] = M.transmit(icon.id, icon.png)
+  end
+  out[#out + 1] = M._place_seq(icon.id, x, y)
+  M._visible = true
+  M._emit(table.concat(out))
+end
+
+-- first meaningful LaTeX error from out.log: the "! ..." line plus the
+-- following l.<n> context line
+function M._extract_log_error(logpath)
+  local f = io.open(logpath, "r")
+  if not f then
+    return nil
+  end
+  local text = f:read("*a")
+  f:close()
+  local lines = {}
+  for l in (text or ""):gmatch("[^\r\n]+") do
+    lines[#lines + 1] = l
+  end
+  for i, l in ipairs(lines) do
+    if l:sub(1, 2) == "! " then
+      local out = { trim(l) }
+      local nl = lines[i + 1]
+      if nl and nl:match("^l%.%d+") then
+        out[#out + 1] = trim(nl)
+      end
+      return out
+    end
+  end
+  return nil
+end
+
+-- greedy wrap at ~60 columns
+local function wrap60(s, width)
+  width = width or 60
+  local out, line = {}, ""
+  for word in s:gmatch("%S+") do
+    if line ~= "" and #line + 1 + #word > width then
+      out[#out + 1] = line
+      line = word
+    elseif line == "" then
+      line = word
+    else
+      line = line .. " " .. word
+    end
+  end
+  out[#out + 1] = line
+  return table.concat(out, "\n")
+end
+
+-- short "LaTeX: ..." hint image via convert label: (fast, no LaTeX)
+local function error_hint_image(err_lines)
+  local path = tmpdir() .. "/errhint.png"
+  local parts = {}
+  for i, l in ipairs(err_lines) do
+    if i == 1 then
+      l = l:gsub("%.$", "")
+    end
+    l = (l:gsub("%c", " ")):gsub("%s+", " ")
+    parts[#parts + 1] = wrap60(l, 60)
+  end
+  local text = "LaTeX: " .. table.concat(parts, "\n")
+  local ok = pcall(vim.fn.system, {
+    "convert", "-background", "white", "-fill", "black", "-pointsize", "16",
+    "label:" .. text, path,
+  })
+  if not ok or vim.v.shell_error ~= 0 then
+    return nil
+  end
+  local data = readfile(path)
+  local w, h
+      if data then w, h = png_dims(data) end
+  if not data or not w then
+    return nil
+  end
+  -- regenerated per failure: always retransmitted
+  return { id = 3, png = data, w = w, h = h, shown = true }
+end
+
+local function on_render_failure(msg, opts, seq)
+  local mode = M.state and M.state.mode or "corner"
+  M._gen_icons()
+  -- replace the hourglass with the bug icon at the same position
+  show_icon(icons.bug, mode, seq)
+  -- then try a short error-hint image from the LaTeX log
+  local errs = M._extract_log_error(tmpdir() .. "/out.log")
+  if errs then
+    local hint = error_hint_image(errs)
+    if hint then
+      show_icon(hint, mode, seq, { own_dims = true, force_transmit = true })
+    end
+  end
+  -- the failed render owns the display now (no stale state left behind)
+  M.state = nil
+  if not opts.silent then
+    notify(msg or "render failed", vim.log.levels.ERROR)
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- idle Σ state: on leaving a subject the image is swapped for the Σ icon
+-- immediately; after g:mathpreview_idle_timeout seconds (0 = never) without
+-- a new preview the image is removed entirely
+-- ---------------------------------------------------------------------------
+M._idle = false    -- Σ is currently displayed
+M._visible = false -- something is placed on the terminal right now
+
+local idle_timer = nil
+
+local function idle_timeout_ms()
+  local t = tonumber(gvar("idle_timeout", 5)) or 0
+  return math.max(0, t) * 1000
+end
+
+-- stop a pending teardown timer only (does not touch the idle state)
+local function cancel_timer()
+  if idle_timer then
+    local t = idle_timer
+    idle_timer = nil
+    pcall(function()
+      t:stop()
+      t:close()
+    end)
+  end
+end
+
+local function cancel_idle()
+  cancel_timer()
+  M._idle = false
+end
+
+-- delayed teardown: only runs when nothing re-entered the idle path
+local function arm_idle()
+  local ms = idle_timeout_ms()
+  if ms <= 0 then
+    return -- Σ stays until something else happens
+  end
+  cancel_timer()
+  idle_timer = uv.new_timer()
+  idle_timer:start(ms, 0, vim.schedule_wrap(function()
+    cancel_timer()
+    if not M._idle then
+      return -- cancelled meanwhile
+    end
+    M._idle = false
+    M.state = nil
+    M._visible = false
+    reset_icon_flags()
+    M.kitty_delete_all()
+  end))
+end
+
+-- the cursor left the subject: swap whatever is displayed for the Σ icon
+-- (instant, pre-generated) and arm the delayed removal
+local function leave_subject()
+  if M._idle or not M._visible then
+    return
+  end
+  M._idle = true
+  M._seq = M._seq + 1 -- an in-flight render belongs to the left subject
+  M._gen_icons()
+  show_icon(icons.sigma, "corner", M._seq, { own_dims = true })
+  arm_idle()
+end
+
+-- one atomic write that leaves exactly one image visible: delete-all,
+-- explicit delete of the previous image id, delete-all-placements,
+-- transmit, place
+local function emit_image(png, id, x, y, cols, rows, prev_id)
+  local out = { delete_all_seq() }
+  if prev_id then
+    out[#out + 1] = gcmd(("a=d,d=i,i=%d,q=1"):format(prev_id))
+  end
+  out[#out + 1] = delete_placements_seq()
+  out[#out + 1] = M.transmit(id, png)
+  out[#out + 1] = M._place_seq(id, x, y, cols, rows)
+  reset_icon_flags()
+  M._visible = true
+  M._emit(table.concat(out))
+end
+
+-- preview the subject under the cursor
+function M.preview(opts)
+  opts = opts or {}
+  if vim.bo.buftype ~= "" then
+    return
+  end
+  local mode = opts.mode or "corner"
+  local subject = M.subject()
+  if not subject then
+    if not opts.silent then
+      notify("nothing to preview under the cursor")
+    end
+    return
+  end
+  -- a preview is about to happen: Σ teardown cancelled, image returns
+  cancel_idle()
+  local key = subject.kind .. "\0" .. (subject.code or subject.path or subject.text or "")
+    .. "\0" .. cur_zoom()
+  -- same subject + same mode: don't recompile, just move the placement
+  if not opts.force and M.state and M.state.key == key and M.state.mode == mode
+      and (mode == "corner" or vim.deep_equal(M.state.win, { M._window_px() })) then
+    place_state()
+    return
+  end
+  local seq = latest()
+  -- instant placeholder at the position the real image will take
+  M._gen_icons()
+  show_icon(icons.hour, mode, seq)
+  -- render callback convention: success → cb(png, w, h [, info]);
+  -- failure → cb(nil, msg)
+  render(subject, mode, seq, function(png, w, h, info)
+    if seq ~= M._seq then
+      return
+    end
+    if not png then
+      on_render_failure(w, opts, seq)
+      return
+    end
+    local prev_id = M.state and M.state.id or nil
+    local st = {
+      id = next_id(),
+      w = w, h = h,
+      dw = (info and info.dw) or w,
+      dh = (info and info.dh) or h,
+      cols = info and info.cols or nil,
+      rows = info and info.rows or nil,
+      nw = (info and info.nw) or w,
+      nh = (info and info.nh) or h,
+      mode = mode, key = key, win = { M._window_px() },
+      pdf = info and info.pdf or nil,
+      subject = subject, kind = subject.kind,
+      center = info and info.center or nil,
+    }
+    M.state = st
+    local x, y = placement_pos(mode, st.center, st.dw, st.dh)
+    emit_image(png, st.id, x, y, st.cols, st.rows, prev_id)
+    if not opts.silent then
+      vim.cmd("redraw")
+    end
+  end)
+end
+
+-- re-render the current image (zoom change): raster re-scales in the
+-- terminal (same image data, no retransmit); vector re-runs only ghostscript
+-- on the cached pdf — no LaTeX recompile
+function M.rerender()
+  local st = M.state
+  if not st then
+    return
+  end
+  local seq = latest()
+  -- keep the dedupe key in sync with the new zoom so the next auto preview
+  -- does not mistake the re-rendered image for a changed subject
+  st.key = state_key(st)
+  if st.kind == "raster" or st.kind == "svg" then
+    local dw, dh, cols, rows = M._raster_display(st.nw or st.w, st.nh or st.h, st.mode)
+    st.dw, st.dh, st.cols, st.rows = dw, dh, cols, rows
+    place_state()
+    vim.cmd("redraw")
+    return
+  end
+  if not st.pdf or fn.filereadable(st.pdf) ~= 1 then
+    return
+  end
+  pdf_to_png(st.pdf, st.mode, seq, function(png, w, h)
+    if seq ~= M._seq then
+      return
+    end
+    if not png then
+      on_render_failure(w, { silent = true }, seq)
+      return
+    end
+    local prev_id = st.id
+    st.id = next_id()
+    st.w, st.h = w, h
+    st.dw, st.dh = w, h
+    st.cols, st.rows = nil, nil
+    local x, y = placement_pos(st.mode, st.center, st.dw, st.dh)
+    emit_image(png, st.id, x, y, st.cols, st.rows, prev_id)
+    vim.cmd("redraw")
+  end)
+end
+
+-- cycle the placement through the four corners (UR → LR → LL → UL)
+function M.cycle()
+  if not M.state then
+    M.preview({ mode = "corner" })
+    return
+  end
+  if M.state.mode ~= "corner" then
+    M.preview({ mode = "corner", force = true })
+    return
+  end
+  M._corner = (M._corner + 1) % 4
+  place_state()
+  vim.cmd("redraw")
+end
+
+-- remove the image from the terminal
+function M.clear()
+  cancel_idle()
+  M.state = nil
+  M._visible = false
+  reset_icon_flags()
+  M.kitty_delete_all()
+end
+
+-- toggle the auto preview (CursorHold + CursorMoved/WinEnter)
+function M.toggle()
+  local now = (vim.g.mathpreview_enabled == false)
+  vim.g.mathpreview_enabled = now
+  notify(now and "auto preview enabled" or "auto preview disabled",
+    vim.log.levels.INFO)
+  if not now then
+    -- disabled: remove everything, including a pending Σ teardown
+    M.clear()
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- auto preview: CursorHold fallback + immediate triggers (WinEnter,
+-- CursorMoved).  A same-subject move in the same window does NOTHING (no
+-- recompile, not even a re-place); leaving the subject swaps in the Σ icon.
+-- ---------------------------------------------------------------------------
+local function ft_allowed()
+  local list = gvar("filetypes",
+    { "tex", "latex", "markdown", "pandoc", "typst", "python", "julia" })
+  for _, f in ipairs(list) do
+    if f == vim.bo.filetype then
+      return true
+    end
+  end
+  return false
+end
+
+-- cheap dedupe key for the auto path (kind + subject + zoom)
+local function auto_key(subject)
+  return subject.kind .. "\0" .. (subject.code or subject.path or subject.text or "")
+    .. "\0" .. cur_zoom()
+end
+
+local function auto()
+  if vim.g.mathpreview_enabled == false then
+    return
+  end
+  if vim.bo.buftype ~= "" or not ft_allowed() then
+    return
+  end
+  local subject = M.subject()
+  if not subject then
+    leave_subject()
+    return
+  end
+  -- same subject in the same window: zero work at all (the image is already
+  -- showing; re-entering it after the Σ swap is handled by M.preview below)
+  if not M._idle and M.state and M.state.key == auto_key(subject)
+      and vim.deep_equal(M.state.win, { M._window_px() }) then
+    return
+  end
+  M.preview({ silent = true, mode = M.state and M.state.mode or "corner" })
+end
+
+-- ---------------------------------------------------------------------------
+-- setup
+-- ---------------------------------------------------------------------------
+function M.setup()
+  local cmd = function(name, fn_, desc, nargs)
+    api.nvim_create_user_command(name, fn_,
+      { nargs = nargs or 0, desc = desc })
+  end
+  cmd("MathPreview", function() M.preview({ mode = "corner" }) end,
+    "preview math/image under the cursor (kitty graphics)")
+  cmd("MathPreviewFull", function() M.preview({ mode = "full" }) end,
+    "preview math/image near-fullscreen")
+  cmd("MathPreviewCycle", function() M.cycle() end,
+    "cycle the math preview through the four corners")
+  cmd("MathPreviewClear", function() M.clear() end,
+    "remove the math preview image")
+  cmd("MathPreviewToggle", function() M.toggle() end,
+    "toggle the CursorHold auto math preview")
+  cmd("MathPreviewZoom", function(a)
+    M.zoom_set(a.args)
+    M.rerender()
+  end, "set the math preview zoom (0.5 .. 8)", 1)
+  cmd("MathPreviewReset", function()
+    M._corner = 0
+    M.clear()
+  end, "reset the math preview (default corner, image removed)")
+
+  local map = function(lhs, rhs, desc)
+    vim.keymap.set("n", lhs, rhs, { desc = desc })
+  end
+  map("<leader>yp", "<Cmd>MathPreview<CR>", "math preview under cursor")
+  map("<leader>yf", "<Cmd>MathPreviewFull<CR>", "math preview fullscreen")
+  map("<leader>yc", "<Cmd>MathPreviewCycle<CR>", "cycle preview corner")
+  map("<leader>yC", "<Cmd>MathPreviewClear<CR>", "clear math preview")
+  map("<leader>yt", "<Cmd>MathPreviewToggle<CR>", "toggle auto math preview")
+  map("<leader>y+", function() M.zoom_step(1.25) end, "math preview zoom in")
+  map("<leader>y-", function() M.zoom_step(1 / 1.25) end, "math preview zoom out")
+
+  local group = api.nvim_create_augroup("MathPreview", { clear = true })
+  -- CursorHold is the fallback; CursorMoved/WinEnter make entering a math
+  -- block (even with the cursor already inside it) preview immediately
+  api.nvim_create_autocmd({ "CursorHold", "WinEnter", "CursorMoved" }, {
+    group = group,
+    callback = auto,
+  })
+  api.nvim_create_autocmd("VimResized", {
+    group = group,
+    callback = function()
+      cell_cache = nil
+    end,
+  })
+  api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = function()
+      M.kitty_delete_all()
+      if tmpdir_path then
+        pcall(fn.delete, tmpdir_path, "rf")
+      end
+    end,
+  })
+
+  -- pre-render the hourglass / bug icons once (ImageMagick drawing, no
+  -- LaTeX) so previews can show instant feedback
+  M._gen_icons()
+end
+
+return M

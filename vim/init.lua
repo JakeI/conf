@@ -552,4 +552,8 @@ require("lsp").commands()
 -- AI Advanced Paste (see lua/aipaste.lua; mappings under <leader>z)
 require("aipaste").setup()
 
+-- Math/image preview via the kitty graphics protocol (see lua/mathpreview.lua;
+-- mappings under <leader>y, replaces the old standalone/ LaTeX preview)
+require("mathpreview").setup()
+
 -- firenvim / neovide laststatus handling is gone; firenvim was removed (see REVIEW.md)

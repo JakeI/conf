@@ -500,3 +500,103 @@ paragraph, session mode using `-s`, `<leader>z?`). One real smoke run against
 assignment order — both indices evaluated before assigning), and `vip` inside
 picker callbacks leaves the mode change deferred, so the paragraph range is
 now computed directly instead of via `vip` + `mode()`.
+
+## Math / image preview via the kitty graphics protocol (2026-11-13)
+
+`vim/standalone/` (the shell/`standalone.lua` LaTeX preview) is replaced by
+`lua/mathpreview.lua`, which renders whatever is under the cursor with real
+compilers and shows the result as a floating image via the kitty graphics
+protocol (Ghostty-native; zellij re-encodes it into DCS passthrough chunks).
+Images are placed next to the cursor and cycle through the four corners with
+`<leader>yc`; a near-fullscreen mode uses the window bbox.
+
+- `<leader>yp` — preview under the cursor; `<leader>yf` — fullscreen;
+  `<leader>yc` — cycle corner (UR→LR→LL→UL, upper right is the default);
+  `<leader>yC` — clear; `<leader>y+/``-` — zoom the preview in/out;
+  `<leader>yt` — toggle auto-preview (which-key group `<leader>y`
+  "preview"). `:MathPreview`, `:MathPreviewFull`, `:MathPreviewCycle`,
+  `:MathPreviewZoom <n>` back the mappings.
+- Subjects: LaTeX inline `$…$` / `\[…\]` / `\(…\)`, `$$…$$` blocks, math
+  environments (`align`, `equation`, …, incl. tikzpicture via the user's
+  `~/conf/tex` preamble — `greek.sty`, `tikz.tex` are always loaded, extra
+  lines via `vim.g.mathpreview_preamble`); Typst `$…$`; python `c**2` /
+  julia `c^2` one-liners converted to LaTeX; markdown; file paths under the
+  cursor — png/jpg/gif/webp/bmp shown scaled up (`vim.g.mathpreview_raster_scale`,
+  default 5) and centered in fullscreen, svg via rsvg-convert, pdf pages via
+  ghostscript, csv/tsv rendered as a LaTeX tabular.
+- Pipeline: latex → `env TEXINPUTS=<texdir>: xelatex -interaction=nonstopmode
+  -halt-on-error` → pdf → (`gs -sDEVICE=bbox` in fullscreen mode) →
+  `gs -sDEVICE=pngalpha` at density `72*(cell_h/12)*zoom` (zoom default 2.0,
+  `vim.g.mathpreview_zoom`) so the PNG has `zoom` pixels per screen pixel;
+  the result is composited over a white background at `1 -
+  vim.g.mathpreview_bg_alpha` opacity (default 0.4 → ~60% transparent, 0
+  skips the composite). The compiled PDF is cached in the preview state, so
+  zoom changes re-run only gs. Compile failure triggers one retry with a
+  minimal preamble (greek/tikz extras can clash). Only the latest render
+  proceeds; results of superseded requests are dropped. Delete-all, the
+  previous image id delete, placement clears, transmit and place go out as
+  ONE atomic write — exactly one image is ever visible.
+- Instant states (all pre-generated with ImageMagick at setup, no LaTeX):
+  an hourglass icon replaces the previous image the moment a render starts;
+  a bug icon (plus a short "LaTeX: <first error line>" hint rendered from
+  out.log via `convert label:`) appears when a compile fails; leaving a math
+  subject swaps to a dim Σ idle icon which is removed entirely after
+  `vim.g.mathpreview_idle_timeout` seconds (default 5, 0 = keep) unless a
+  new subject is previewed meanwhile.
+- Placement: cursor-anchored CUP + `a=p,i=…,q=1,C=1,X=…,Y=…` so the image
+  follows scrolling without redrawing; the corner index is session-global
+  (`M._corner`, resets only on restart) and survives re-renders.
+- Auto-preview fires on `CursorMoved`/`WinEnter`/`CursorHold` (on by
+  default, `<leader>yt` / `vim.g.mathpreview_enabled` to toggle), silently
+  deduping by subject key + window: staying inside the same subject does
+  nothing, moving into a different one renders instantly, moving out shows
+  the Σ idle state.
+- Output goes through a nonblocking chunked writer to `/dev/tty` (fallback
+  stdout): nvim 0.12's AppImage splits TUI and Lua server, the server has no
+  controlling terminal and inherits a nonblocking stdout, which used to
+  truncate large transmits (the fullscreen stall). The queue re-queues
+  partial writes and retries on EAGAIN.
+- Terminal cell size (needed for px-accurate placement) is queried with
+  `CSI 16t` from a short-lived child process (`io.popen` blocks nvim's event
+  loop, so the child can not race the TUI for the response; the child
+  reopens the tty by name because nvim's inherited stdin is O_NONBLOCK and
+  runs the reader under `timeout --foreground` — without it `dd` lands in a
+  background process group, gets SIGTTIN-stopped and silently reads
+  nothing, which also made hovering CSV paths sit dead for >1 s). The
+  result is cached until `VimResized`; fallback 10×20; override via
+  `vim.g.mathpreview_cell = {w, h}`. Note: zellij's input router forwards
+  the query outward reliably but delivers responses back only
+  intermittently, so inside zellij the fallback or the override may apply —
+  verify visually and set the override if the zoom is off.
+
+Tests: headless module suite with fake compilers/spy bin
+(`/tmp/opencode/mp/test-module.sh`, 216 checks — subject detection,
+expression conversion, table parsing, document assembly, corner/fit math,
+emit framing, dedupe, toggle/clear, icon states, zoom re-render from the
+cached pdf, idle-state machine, timer cancellation); full-config pty
+end-to-end (`/tmp/opencode/mp/e2e.py`, 63 checks — real CSI 16t round trip,
+transmit/place/CUP through the real TUI, corner cycle with persistence,
+single-image atomicity, fullscreen, clear, CursorHold auto preview,
+toggles, WinEnter/CursorMoved triggers with real keys, Σ idle + teardown,
+split-window re-placement); a real-tools smoke run (real
+xelatex/gs/typst/rsvg-convert/convert, greek.sty,
+`/tmp/opencode/mp/smoke.py`, 35 checks — LaTeX/markdown/typst/python/julia/
+csv/png/jpg/svg/pdf/full-mode renders with plausible dimensions, bg-alpha
+compositing, failure/hint path, zoom-without-recompile); a real-tools pty
+run (`/tmp/opencode/mp/full-pty.py`, 19 checks — fullscreen vector+raster
+placement byte-aligned to the real pty, no-ft responsiveness, CSV hover in
+the TUI); and a zellij e2e (`/tmp/opencode/mp/zj-e2e.py`, 13 checks —
+session reachable behind zellij, graphics reach the outer terminal (raw APC
+or zellij's DCS 26661 re-encoding), cell query resolvable, cycle, no
+freeze, clear). Testing quirks: nvim's TUI consumes `CSI 16t` responses
+before any `vim.on_key` handler (hence the child-process query);
+`vim.on_key` callbacks don't fire during `vim.wait`; a `vim.on_key`
+collector registered without a namespace id must be removed with the
+*returned* id; `nvim`'s spawned job processes share the foreground process
+group (a plain `timeout dd` in a shell test gets SIGTTIN-stopped and
+silently reads nothing); the config keeps the column on `N G` (motions in
+tests must be absolute); with `updatetime=100` the auto preview re-renders
+~100 ms after a clear, so tests that assert cleared state must disable auto
+first; `nvim_win_set_cursor` via RPC does not fire `CursorMoved` — tests
+must use real keys or `nvim_exec_autocmds`.
+
