@@ -586,9 +586,10 @@ compositing, failure/hint path, zoom-without-recompile); a real-tools pty
 run (`/tmp/opencode/mp/full-pty.py`, 19 checks — fullscreen vector+raster
 placement byte-aligned to the real pty, no-ft responsiveness, CSV hover in
 the TUI); and a zellij e2e (`/tmp/opencode/mp/zj-e2e.py`, 13 checks —
-session reachable behind zellij, graphics reach the outer terminal (raw APC
-or zellij's DCS 26661 re-encoding), cell query resolvable, cycle, no
-freeze, clear). Testing quirks: nvim's TUI consumes `CSI 16t` responses
+session reachable behind zellij, cell query, cycle, no freeze, clear).
+Its old graphics assertion also accepted DCS 26661 session metadata, which is
+not evidence of image transmission; that assertion was insufficient.
+Testing quirks: nvim's TUI consumes `CSI 16t` responses
 before any `vim.on_key` handler (hence the child-process query);
 `vim.on_key` callbacks don't fire during `vim.wait`; a `vim.on_key`
 collector registered without a namespace id must be removed with the
@@ -656,3 +657,27 @@ opt-in `tests/proofreading_live.lua` (two synthetic English/German cases through
 the actual action and unchanged default model). The live cases passed exact
 minimal corrections while preserving proper names, mathematical Unicode and
 emoji; this small sample is not a general model-quality guarantee.
+
+## MathPreview: image ownership and replacement (2026-11-13)
+
+The lingering hourglass/Sigma/content images were a real protocol bug, not
+terminal-query timing: `a=p,d=A` is a placement action, not a deletion. Also,
+repeated placement without an explicit placement ID creates additional copies.
+All display transitions now share one ownership-aware replacement path with a
+stable placement ID, valid `a=d,d=i/I,i=...` deletes, and preview-owned image
+IDs. Clear and exit no longer delete every other application's terminal images.
+
+Clear, leaving a subject and idle teardown invalidate pending render callbacks.
+Repeated movement within a still-compiling subject does not spawn more
+compilers; separate per-render directories prevent superseded processes from
+overwriting the active output. Cached icon data is only retransmitted after it
+has actually been freed. The output queue preserves complete graphics-command
+boundaries between units and retries partial writes in order; a logical
+replacement operation is not assumed to be an atomic OS write.
+
+`tests/mathpreview_protocol.lua` uses an independent protocol state model:
+transmission, placement identity, data lifetime, unrelated images, rapid
+transitions, error states, cached re-placement and clear during compilation.
+The corrected lifecycle passes all twelve scenarios; the original module fails
+all twelve. These persistent semantic tests supersede the earlier transient
+`/tmp` tests and their inadequate string-only assertions.

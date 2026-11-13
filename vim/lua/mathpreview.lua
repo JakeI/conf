@@ -36,9 +36,13 @@
 -- (idle) icon; if no new subject is previewed within
 -- g:mathpreview_idle_timeout seconds the image is removed entirely.
 --
--- Exactly one image is ever visible: every placement emits the explicit
--- delete of the previous image id plus a delete-all of placements inside
--- the same atomic write as the new transmit/place.
+-- Exactly one preview-owned image placement is ever visible: every
+-- transition goes through one shared replacement routine that removes the
+-- previous preview placement and places the new image (same image id +
+-- explicit placement id => flicker-free replace) inside a single atomic
+-- write.  All image ids are allocated from a session-unique random range,
+-- so deletes never touch images owned by other terminal applications, and
+-- cached icon data is only retransmitted after it was actually freed.
 --
 -- The user's tex dir (~/conf/tex) is put on TEXINPUTS so \usepackage{greek}
 -- picks up the personal greek.sty, and the combining-character filter from
@@ -224,14 +228,47 @@ end
 -- way with EAGAIN and the picture is silently truncated.  Keep an ordered
 -- queue and retry short/EAGAIN writes from the event loop instead.
 local uv = vim.uv or vim.loop
-local tty_fd = nil        -- /dev/tty fd once opened; false = stdout fallback
-local write_queue = {}    -- pending small chunks, emitted strictly in order
+local tty_fd = nil          -- /dev/tty fd once opened; false = stdout fallback
+local write_queue = {}      -- whole APC units, written strictly in order
 local pumping = false
 local write_retries = 0
--- small writes only: on a non-blocking tty (nvim's TUI sets stdout
--- O_NONBLOCK) the kernel queue accepts tiny chunks intermittently, and a
--- megabyte-sized write() would sit in EAGAIN forever
-local CHUNK_OUT = 2048
+local write_drop_warned = false
+
+-- The queue holds atomic units split at kitty APC boundaries: every
+-- ESC_G ... ST sequence stays inside one unit, so a part-written APC can
+-- never be interleaved with the TUI's own screen updates (which nvim emits
+-- between timer ticks of the queue pump), and a failed write can only ever
+-- drop whole control sequences, never tear one mid-packet.  Our largest APC
+-- is one 4096-byte base64 transmit chunk (~4.2 kB total), so units stay
+-- small enough for tty writes; anything larger would still be kept whole
+-- and retried via the short-write path (see write_step).
+local function split_apc_units(data)
+  if not data:find(ESC_G, 1, true) then
+    return { data }
+  end
+  local units, start, pos = {}, 1, 1
+  while true do
+    local s = data:find(ESC_G, pos, true)
+    if not s then
+      break
+    end
+    if s > start then
+      units[#units + 1] = data:sub(start, s - 1)
+      start = s
+    end
+    pos = s + #ESC_G
+  end
+  units[#units + 1] = data:sub(start)
+  -- sanity: each unit must hold balanced APCs (every ESC_G closed by ST);
+  -- otherwise keep the blob whole rather than emit a partial packet
+  for _, u in ipairs(units) do
+    if select(2, u:gsub(ESC_G, "")) ~= select(2, u:gsub(ST, "")) then
+      return { data }
+    end
+  end
+  return units
+end
+M._split_apc_units = split_apc_units -- test hook
 
 local function out_fd()
   if tty_fd == nil then
@@ -252,24 +289,39 @@ local function write_step()
   if ok and written == #s then
     table.remove(write_queue, 1)
     write_retries = 0
+    write_drop_warned = false
   elseif ok and type(written) == "number" and written > 0 then
+    -- short write: retry the SAME unit; no later frame may overtake it
     write_queue[1] = s:sub(written + 1)
     write_retries = 0
   else
     -- EAGAIN / queue full ("EAGAIN: resource temporarily unavailable"):
-    -- retry from the event loop, the terminal drains asynchronously.  A
-    -- hard error drops the chunk instead of spinning forever.
+    -- retry from the event loop, the terminal drains asynchronously.  On a
+    -- hard error (or when the terminal never accepts the unit again) drop
+    -- whole remaining units — queue entries are complete APC packets, so
+    -- the stream stays aligned and the terminal parser never sees a torn
+    -- control sequence.
     local msg = (not ok) and tostring(written) or tostring(err or "")
     if msg:find("EAGAIN", 1, true) or msg:find("EWOULDBLOCK", 1, true) then
       write_retries = write_retries + 1
       if write_retries > 60000 then
-        table.remove(write_queue, 1) -- terminal not accepting: give up
+        write_queue = {} -- terminal not accepting: give up, whole units only
         write_retries = 0
+        if not write_drop_warned then
+          write_drop_warned = true
+          notify("kitty graphics output dropped (terminal stopped accepting writes)",
+            vim.log.levels.ERROR)
+        end
       end
       wait = 1
     else
-      table.remove(write_queue, 1)
+      write_queue = {}
       write_retries = 0
+      if not write_drop_warned then
+        write_drop_warned = true
+        notify("kitty graphics output dropped (write error: " .. msg .. ")",
+          vim.log.levels.ERROR)
+      end
     end
   end
   pumping = false
@@ -279,10 +331,8 @@ local function write_step()
 end
 
 local function raw_out(data)
-  local pos = 1
-  while pos <= #data do
-    write_queue[#write_queue + 1] = data:sub(pos, pos + CHUNK_OUT - 1)
-    pos = pos + CHUNK_OUT
+  for _, unit in ipairs(split_apc_units(data)) do
+    write_queue[#write_queue + 1] = unit
   end
   write_step()
 end
@@ -410,14 +460,6 @@ function M.transmit(id, png)
   return table.concat(parts)
 end
 
-function M.kitty_delete_all()
-  M._emit(gcmd("a=d,d=A,q=1"))
-end
-
-function M.kitty_delete_placements()
-  M._emit(gcmd("a=p,d=A,q=1"))
-end
-
 -- screen cell (1-based row/col in screen coordinates, tabline included –
 -- win_screenpos() documents that the first window sits at row 2 when a
 -- tabline is shown, so screen rows map 1:1 onto terminal rows)
@@ -443,7 +485,7 @@ function M._place_seq(id, x, y, cols, rows)
   local row0 = math.floor(y / chh) + 1
   local X = x - (col0 - 1) * cw
   local Y = y - (row0 - 1) * chh
-  local params = ("a=p,i=%d,q=1,C=1,X=%d,Y=%d"):format(id, X, Y)
+  local params = ("a=p,i=%d,p=%d,q=1,C=1,X=%d,Y=%d"):format(id, M._placement_id, X, Y)
   if cols and rows and cols > 1 and rows > 1 then
     params = params .. (",c=%d,r=%d"):format(cols, rows)
   end
@@ -459,20 +501,117 @@ function M._place_seq(id, x, y, cols, rows)
   return table.concat(out)
 end
 
-local delete_all_seq = function()
-  return gcmd("a=d,d=A,q=1")
+-- ---------------------------------------------------------------------------
+-- kitty ownership model
+-- ---------------------------------------------------------------------------
+-- The preview allocates all image ids from a session-unique random range
+-- (M._id_base), so its delete commands can never hit images that other
+-- terminal applications placed: deletes always name preview-owned ids.
+-- Icons (hourglass base+1, bug base+2, sigma base+4) transmit once and stay
+-- cached; error hints and rendered content get fresh ids and their data is
+-- freed when superseded.  There is exactly ONE preview-owned placement at
+-- any instant, always using the same explicit placement id (re-placing the
+-- same image id + placement id replaces it without flicker, per protocol).
+M._id_base = 0
+M._owned = {}       -- image id -> "icon" | "real" (data present in terminal)
+M._placed = nil     -- { id = ... } currently placed preview image
+M._placement_id = 1 -- stable explicit placement id (must be 1 .. 2^32-1)
+
+local reset_icon_flags -- forward declaration (defined with the icons)
+
+local function id_base()
+  if M._id_base == 0 then
+    -- seed from wall clock + monotonic time so concurrent nvim sessions
+    -- never share a range; [2^26, ~2.2e9] stays clear of small ids that
+    -- other applications use and fits the protocol's 32-bit id
+    math.randomseed((os.time() * 1000 + math.floor(uv.hrtime() / 1000)) % 2147483647)
+    M._id_base = 67108864 + math.random(0, 268435455) * 8
+  end
+  return M._id_base
 end
 
-local delete_placements_seq = function()
-  return gcmd("a=p,d=A,q=1")
+local function next_real_id()
+  M._id = (M._id or (id_base() + 7)) + 1
+  return M._id
 end
 
-function M.kitty_delete_all()
-  M._emit(delete_all_seq())
+-- remove one placement of an owned image; lowercase d=i keeps the image
+-- data cached so it can be re-placed without retransmit, uppercase d=I
+-- frees it (used when the image is superseded for good)
+local function delete_placement_seq(id, free)
+  return gcmd(("a=d,d=%s,i=%d,p=%d,q=1"):format(free and "I" or "i", id, M._placement_id))
 end
 
-function M.kitty_delete_placements()
-  M._emit(delete_placements_seq())
+-- remove an owned image entirely (all placements + data)
+local function delete_image_seq(id)
+  return gcmd(("a=d,d=I,i=%d,q=1"):format(id))
+end
+
+-- Shared replacement routine for every transition: icons (hourglass, bug,
+-- sigma), error hints, rendered content, cycle and cached re-place.
+--   png      payload to transmit; nil when the data is already in the
+--            terminal (never called with nil for freed data — callers
+--            check M._owned first)
+--   kind     "icon" (data stays cached) or "real" (tracked for freeing)
+--   free_id  optional id of a preview-owned real image whose data is
+--            superseded and must be freed in the same atomic write
+-- Leaves exactly one preview-owned placement on screen; never touches
+-- images owned by other terminal applications.
+local function transition(new_id, png, x, y, cols, rows, kind, free_id)
+  local out = {}
+  local placed = M._placed
+  if placed and placed.id ~= new_id then
+    -- lowercase: the previous image's data stays cached (icons are
+    -- re-shown constantly; superseded content data is freed below or on
+    -- the next teardown)
+    out[#out + 1] = delete_placement_seq(placed.id, false)
+  end
+  if free_id and free_id ~= new_id and M._owned[free_id] == "real" then
+    out[#out + 1] = delete_image_seq(free_id)
+    M._owned[free_id] = nil
+  end
+  if png then
+    out[#out + 1] = M.transmit(new_id, png)
+    M._owned[new_id] = kind
+  end
+  out[#out + 1] = M._place_seq(new_id, x, y, cols, rows)
+  M._placed = { id = new_id }
+  M._visible = true
+  M._emit(table.concat(out))
+end
+
+-- remove every preview-owned image (placements AND data); never touches
+-- images owned by other terminal applications.  Used by clear, toggle-off,
+-- the idle teardown and VimLeavePre.
+local function teardown_owned()
+  local out = {}
+  for id in pairs(M._owned) do
+    out[#out + 1] = delete_image_seq(id)
+  end
+  M._owned = {}
+  M._placed = nil
+  M._visible = false
+  reset_icon_flags() -- icon data was freed: icons must be retransmitted
+  if #out > 0 then
+    M._emit(table.concat(out))
+  end
+end
+
+-- free superseded content data that is neither placed nor referenced by
+-- the live state (e.g. the real image behind a failed re-render)
+local function sweep_orphans()
+  local placed = M._placed
+  local out = {}
+  for id, k in pairs(M._owned) do
+    if k == "real" and id ~= (placed and placed.id)
+        and not (M.state and M.state.id == id) then
+      out[#out + 1] = delete_image_seq(id)
+      M._owned[id] = nil
+    end
+  end
+  if #out > 0 then
+    M._emit(table.concat(out))
+  end
 end
 
 -- ---------------------------------------------------------------------------
@@ -1009,7 +1148,7 @@ local function res_ok(res)
 end
 
 -- ---------------------------------------------------------------------------
--- tmpdir
+-- tmpdir / per-render workdirs
 -- ---------------------------------------------------------------------------
 local tmpdir_path = nil
 local function tmpdir()
@@ -1021,6 +1160,36 @@ local function tmpdir()
   return tmpdir_path
 end
 
+-- Per-render workdir: rapid different-subject previews each get their own
+-- out.tex/out.pdf/out.png, so a superseded compile can never clobber the
+-- output of the render that is still active (they all used to share one
+-- tmpdir's out.pdf/out.png).
+function M._workdir(seq)
+  local dir = tmpdir() .. ("/r%d"):format(seq)
+  fn.mkdir(dir, "p")
+  return dir
+end
+
+-- drop workdirs of finished/superseded renders, but never the one holding
+-- the cached pdf of the live state (zoom re-renders re-read that pdf)
+function M._clean_workdirs(keep)
+  local root = tmpdir()
+  local keepname = keep and keep:match("[^/]+$") or nil
+  local scandir = uv.fs_scandir(root)
+  if not scandir then
+    return
+  end
+  while true do
+    local name = uv.fs_scandir_next(scandir)
+    if not name then
+      break
+    end
+    if name:match("^r%d+$") and name ~= keepname then
+      pcall(fn.delete, root .. "/" .. name, "rf")
+    end
+  end
+end
+
 -- ---------------------------------------------------------------------------
 -- render pipeline
 -- ---------------------------------------------------------------------------
@@ -1028,7 +1197,7 @@ end
 -- matches the display size → composite over the semi-white backdrop → png.
 -- Runs on the *cached* pdf for zoom changes, so re-renders skip LaTeX.
 local function pdf_to_png(pdf, mode, seq, cb)
-  local dir = tmpdir()
+  local dir = M._workdir(seq)
   local png = dir .. "/out.png"
   local bgpng = dir .. "/out_bg.png"
 
@@ -1130,7 +1299,7 @@ end
 
 -- vector: compile (or existing pdf) → pdf_to_png
 local function render_vector(subject, mode, seq, cb)
-  local dir = tmpdir()
+  local dir = M._workdir(seq)
   local pdf = dir .. "/out.pdf"
 
   if subject.kind == "pdffile" then
@@ -1142,8 +1311,6 @@ local function render_vector(subject, mode, seq, cb)
     end)
     return
   end
-  -- clear previous outputs so a failed compile can't fall back to the
-  -- previous run's pdf/png (the tmpdir is reused)
   os.remove(pdf)
   os.remove(dir .. "/out.png")
   os.remove(dir .. "/out_bg.png")
@@ -1190,14 +1357,14 @@ local function render_vector(subject, mode, seq, cb)
     local have = fn.filereadable(pdf) == 1
     if res_ok(res) and have then
       pdf_to_png(pdf, mode, seq, function(data, w, h)
-        cb(data, w, h, { pdf = pdf })
+        cb(data, w, h, { pdf = pdf, dir = dir })
       end)
       return
     end
     -- xelatex may still produce a usable pdf despite a non-zero exit
     if have and subject.kind ~= "typst" then
       pdf_to_png(pdf, mode, seq, function(data, w, h)
-        cb(data, w, h, { pdf = pdf })
+        cb(data, w, h, { pdf = pdf, dir = dir })
       end)
       return
     end
@@ -1250,7 +1417,7 @@ local function render_raster(subject, mode, seq, cb)
       on_data(src_data)
       return
     end
-    local out = tmpdir() .. "/out.png"
+    local out = M._workdir(seq) .. "/as_png.png"
     run({ "convert", src, out }, seq, function(res)
       if not res_ok(res) then
         cb(nil, "convert failed")
@@ -1275,7 +1442,7 @@ local function render_raster(subject, mode, seq, cb)
 
     if subject.kind == "svg" then
       -- render at the target display width: crisp vector scaling
-      local out = tmpdir() .. "/out.png"
+      local out = M._workdir(seq) .. "/svg.png"
       run({ "rsvg-convert", "--keep-aspect-ratio", "-w", tostring(dw),
         "-o", out, path }, seq, function(res)
         if not res_ok(res) then
@@ -1295,7 +1462,7 @@ local function render_raster(subject, mode, seq, cb)
 
     if dw < w or dh < h then
       -- display smaller than the source: downscale for real
-      local out = tmpdir() .. "/out.png"
+      local out = M._workdir(seq) .. "/resized.png"
       run({ "convert", path, "-resize", ("%dx%d"):format(dw, dh), out }, seq, function(res)
         if not res_ok(res) then
           cb(nil, "convert failed")
@@ -1380,8 +1547,8 @@ local ICON_SIGMA = {
   "-draw", "polyline 12,8 34,8 14,22 34,36 12,36",
 }
 
--- ids 1/2/4 are reserved for the icons, 3 for the error hint (real images
--- start at 100)
+-- icon ids are fixed offsets inside the preview's session-unique id range
+-- (hourglass, bug, sigma; error hints get fresh real-image ids per failure)
 local function icon_def(id, args)
   local path = tmpdir() .. ("/icon%d.png"):format(id)
   -- NB: `unpack` must go last in a table constructor (Lua truncates it to
@@ -1409,15 +1576,17 @@ function M._gen_icons()
     return
   end
   icons = {
-    hour = icon_def(1, ICON_HOURGLASS),
-    bug = icon_def(2, ICON_BUG),
-    sigma = icon_def(4, ICON_SIGMA),
+    hour = icon_def(id_base() + 1, ICON_HOURGLASS),
+    bug = icon_def(id_base() + 2, ICON_BUG),
+    sigma = icon_def(id_base() + 4, ICON_SIGMA),
   }
   M._icons = icons -- test hook
 end
 M._icons_reset = function() icons = nil end -- test hook
 
-local function reset_icon_flags()
+-- mark all icon data as gone from the terminal: only called when the icon
+-- images were actually freed (teardown), so the next show retransmits them
+reset_icon_flags = function()
   if icons then
     for _, k in ipairs({ "hour", "bug", "sigma" }) do
       if icons[k] then
@@ -1431,13 +1600,8 @@ end
 -- display
 -- ---------------------------------------------------------------------------
 M.state = nil
-M._id = 100
+M._pending = nil -- { key =, mode =, seq = } of a compile currently in flight
 M._corner = 0 -- session-global corner index: 0 UR, 1 LR, 2 LL, 3 UL
-
-local function next_id()
-  M._id = M._id + 1
-  return M._id
-end
 
 -- dedupe key for the state after a re-render (subject + current zoom)
 local function state_key(st)
@@ -1463,20 +1627,22 @@ local function placement_pos(mode, center, dw, dh)
     { x = wx, y = wy, w = ww, h = wh }, cw, chh)
 end
 
--- re-place the current image (same id, data stays transmitted)
+-- re-place the current image (same id; the data must still be owned —
+-- freed data is never re-placed)
 local function place_state()
   if not M.state then
     return
   end
   local st = M.state
+  if not M._owned[st.id] then
+    return
+  end
   local x, y = placement_pos(st.mode, st.center, st.dw, st.dh)
-  M._visible = true
-  M._emit(delete_placements_seq()
-    .. M._place_seq(st.id, x, y, st.cols, st.rows))
+  transition(st.id, nil, x, y, st.cols, st.rows, "real", nil)
 end
 
--- show an instant icon (hourglass / bug / error hint) where the image will
--- appear; one atomic write that leaves exactly one image visible
+-- show an instant icon (hourglass / bug / error hint / sigma) where the
+-- image will appear; one atomic write that leaves exactly one image visible
 local function show_icon(icon, mode, seq, opts)
   opts = opts or {}
   if seq ~= M._seq then
@@ -1484,9 +1650,12 @@ local function show_icon(icon, mode, seq, opts)
   end
   if not icon then
     -- nothing available: at least drop the current placement so no stale
-    -- image keeps showing
+    -- image keeps showing (data stays cached for later re-shows)
+    if M._placed then
+      M._emit(delete_placement_seq(M._placed.id, false))
+      M._placed = nil
+    end
     M._visible = false
-    M._emit(delete_placements_seq())
     return
   end
   local dw, dh = icon.w, icon.h
@@ -1495,14 +1664,14 @@ local function show_icon(icon, mode, seq, opts)
     dw, dh = st.dw, st.dh
   end
   local x, y = placement_pos(mode, nil, dw, dh)
-  local out = { delete_placements_seq() }
-  if opts.force_transmit or not icon.shown then
+  -- retransmit only when the data is not cached in the terminal (never
+  -- shown before, or freed by a teardown since)
+  local png = nil
+  if opts.force_transmit or not icon.shown or not M._owned[icon.id] then
     icon.shown = true
-    out[#out + 1] = M.transmit(icon.id, icon.png)
+    png = icon.png
   end
-  out[#out + 1] = M._place_seq(icon.id, x, y)
-  M._visible = true
-  M._emit(table.concat(out))
+  transition(icon.id, png, x, y, nil, nil, "icon", nil)
 end
 
 -- first meaningful LaTeX error from out.log: the "! ..." line plus the
@@ -1550,8 +1719,8 @@ local function wrap60(s, width)
 end
 
 -- short "LaTeX: ..." hint image via convert label: (fast, no LaTeX)
-local function error_hint_image(err_lines)
-  local path = tmpdir() .. "/errhint.png"
+local function error_hint_image(err_lines, dir)
+  local path = (dir or tmpdir()) .. "/errhint.png"
   local parts = {}
   for i, l in ipairs(err_lines) do
     if i == 1 then
@@ -1574,25 +1743,29 @@ local function error_hint_image(err_lines)
   if not data or not w then
     return nil
   end
-  -- regenerated per failure: always retransmitted
-  return { id = 3, png = data, w = w, h = h, shown = true }
+  -- regenerated per failure under a fresh id: always retransmitted (the
+  -- previous hint's data is freed by the orphan sweep once unplaced)
+  return { id = next_real_id(), png = data, w = w, h = h, shown = true }
 end
 
 local function on_render_failure(msg, opts, seq)
   local mode = M.state and M.state.mode or "corner"
+  local dir = M._workdir(seq)
   M._gen_icons()
   -- replace the hourglass with the bug icon at the same position
   show_icon(icons.bug, mode, seq)
   -- then try a short error-hint image from the LaTeX log
-  local errs = M._extract_log_error(tmpdir() .. "/out.log")
+  local errs = M._extract_log_error(dir .. "/out.log")
   if errs then
-    local hint = error_hint_image(errs)
+    local hint = error_hint_image(errs, dir)
     if hint then
       show_icon(hint, mode, seq, { own_dims = true, force_transmit = true })
     end
   end
   -- the failed render owns the display now (no stale state left behind)
   M.state = nil
+  -- free content data that is now neither placed nor referenced by state
+  sweep_orphans()
   if not opts.silent then
     notify(msg or "render failed", vim.log.levels.ERROR)
   end
@@ -1644,10 +1817,10 @@ local function arm_idle()
       return -- cancelled meanwhile
     end
     M._idle = false
+    M._seq = M._seq + 1 -- invalidate any in-flight render
+    M._pending = nil
     M.state = nil
-    M._visible = false
-    reset_icon_flags()
-    M.kitty_delete_all()
+    teardown_owned()
   end))
 end
 
@@ -1659,25 +1832,17 @@ local function leave_subject()
   end
   M._idle = true
   M._seq = M._seq + 1 -- an in-flight render belongs to the left subject
+  M._pending = nil
   M._gen_icons()
   show_icon(icons.sigma, "corner", M._seq, { own_dims = true })
   arm_idle()
 end
 
--- one atomic write that leaves exactly one image visible: delete-all,
--- explicit delete of the previous image id, delete-all-placements,
--- transmit, place
-local function emit_image(png, id, x, y, cols, rows, prev_id)
-  local out = { delete_all_seq() }
-  if prev_id then
-    out[#out + 1] = gcmd(("a=d,d=i,i=%d,q=1"):format(prev_id))
-  end
-  out[#out + 1] = delete_placements_seq()
-  out[#out + 1] = M.transmit(id, png)
-  out[#out + 1] = M._place_seq(id, x, y, cols, rows)
-  reset_icon_flags()
-  M._visible = true
-  M._emit(table.concat(out))
+-- render completion: replace whatever is on screen with the new content
+-- image.  The superseded content image's data is freed in the same atomic
+-- write (free_id); icon data stays cached.
+local function emit_image(png, id, x, y, cols, rows, free_id)
+  transition(id, png, x, y, cols, rows, "real", free_id)
 end
 
 -- preview the subject under the cursor
@@ -1704,7 +1869,14 @@ function M.preview(opts)
     place_state()
     return
   end
+  -- a compile for this exact subject/mode is already in flight: never spawn
+  -- a second one (CursorMoved fires per keystroke while nothing is done yet)
+  if not opts.force and M._pending and M._pending.key == key
+      and M._pending.mode == mode then
+    return
+  end
   local seq = latest()
+  M._pending = { key = key, mode = mode, seq = seq }
   -- instant placeholder at the position the real image will take
   M._gen_icons()
   show_icon(icons.hour, mode, seq)
@@ -1712,7 +1884,10 @@ function M.preview(opts)
   -- failure → cb(nil, msg)
   render(subject, mode, seq, function(png, w, h, info)
     if seq ~= M._seq then
-      return
+      return -- superseded (new preview / clear / idle): never resurrect
+    end
+    if M._pending and M._pending.seq == seq then
+      M._pending = nil
     end
     if not png then
       on_render_failure(w, opts, seq)
@@ -1720,7 +1895,7 @@ function M.preview(opts)
     end
     local prev_id = M.state and M.state.id or nil
     local st = {
-      id = next_id(),
+      id = next_real_id(),
       w = w, h = h,
       dw = (info and info.dw) or w,
       dh = (info and info.dh) or h,
@@ -1730,12 +1905,14 @@ function M.preview(opts)
       nh = (info and info.nh) or h,
       mode = mode, key = key, win = { M._window_px() },
       pdf = info and info.pdf or nil,
+      dir = info and info.dir or nil,
       subject = subject, kind = subject.kind,
       center = info and info.center or nil,
     }
     M.state = st
     local x, y = placement_pos(mode, st.center, st.dw, st.dh)
     emit_image(png, st.id, x, y, st.cols, st.rows, prev_id)
+    M._clean_workdirs(st.dir)
     if not opts.silent then
       vim.cmd("redraw")
     end
@@ -1773,12 +1950,14 @@ function M.rerender()
       return
     end
     local prev_id = st.id
-    st.id = next_id()
+    st.id = next_real_id()
     st.w, st.h = w, h
     st.dw, st.dh = w, h
     st.cols, st.rows = nil, nil
     local x, y = placement_pos(st.mode, st.center, st.dw, st.dh)
     emit_image(png, st.id, x, y, st.cols, st.rows, prev_id)
+    -- keep the workdir holding the cached pdf, drop the re-render's own
+    M._clean_workdirs(st.dir)
     vim.cmd("redraw")
   end)
 end
@@ -1793,6 +1972,8 @@ function M.cycle()
     M.preview({ mode = "corner", force = true })
     return
   end
+  -- re-placing the live content cancels a pending Σ teardown
+  cancel_idle()
   M._corner = (M._corner + 1) % 4
   place_state()
   vim.cmd("redraw")
@@ -1801,10 +1982,12 @@ end
 -- remove the image from the terminal
 function M.clear()
   cancel_idle()
+  -- invalidate in-flight renders and re-renders: their callbacks must not
+  -- resurrect anything after the clear
+  M._seq = M._seq + 1
   M.state = nil
-  M._visible = false
-  reset_icon_flags()
-  M.kitty_delete_all()
+  M._pending = nil
+  teardown_owned()
 end
 
 -- toggle the auto preview (CursorHold + CursorMoved/WinEnter)
@@ -1859,7 +2042,14 @@ local function auto()
       and vim.deep_equal(M.state.win, { M._window_px() }) then
     return
   end
-  M.preview({ silent = true, mode = M.state and M.state.mode or "corner" })
+  -- a compile for this exact subject is already running: let it finish
+  -- instead of respawning it on every CursorMoved
+  local mode = M.state and M.state.mode or "corner"
+  local key = auto_key(subject)
+  if M._pending and M._pending.key == key and M._pending.mode == mode then
+    return
+  end
+  M.preview({ silent = true, mode = mode })
 end
 
 -- ---------------------------------------------------------------------------
@@ -1916,7 +2106,11 @@ function M.setup()
   api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
-      M.kitty_delete_all()
+      -- only preview-owned images: never wipe images of other applications
+      M._seq = M._seq + 1
+      M.state = nil
+      M._pending = nil
+      teardown_owned()
       if tmpdir_path then
         pcall(fn.delete, tmpdir_path, "rf")
       end
