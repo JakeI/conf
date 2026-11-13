@@ -272,6 +272,25 @@ if not vim.g.lazy_did_setup then
   })
 end
 
+-- chrisbra/csv.vim is lazy-loaded by filetype; by the time lazy puts it on
+-- the runtimepath, the built-in filetype machinery has already sourced
+-- Neovim's own ftplugin/csv.vim (0.12 ships one), which sets b:did_ftplugin
+-- and thus makes the csv.vim ftplugin finish early — it never runs, and the
+-- syntax script warns "Invalid column pattern ... ftplugin hasn't been
+-- sourced". Re-run the ftplugin for this buffer once the plugin is actually
+-- loaded (this autocmd is registered after lazy's, so the plugin is there).
+vim.api.nvim_create_autocmd("FileType", {
+  group = group,
+  pattern = "csv",
+  callback = function(args)
+    if not vim.g.loaded_csv or vim.b[args.buf].csv_ftplugin_ran then return end
+    vim.b[args.buf].csv_ftplugin_ran = true
+    vim.api.nvim_buf_call(args.buf, function()
+      vim.cmd("unlet! b:did_ftplugin | runtime! ftplugin/csv.vim")
+    end)
+  end,
+})
+
 -- =============================================================================
 --  Mappings  (keys unchanged from the old vimrc)
 -- =============================================================================

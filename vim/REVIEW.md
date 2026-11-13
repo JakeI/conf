@@ -600,3 +600,18 @@ tests must be absolute); with `updatetime=100` the auto preview re-renders
 first; `nvim_win_set_cursor` via RPC does not fire `CursorMoved` — tests
 must use real keys or `nvim_exec_autocmds`.
 
+## CSV ftplugin warnings (2026-11-13)
+
+Opening a CSV file printed "CSV Syntax:Invalid column pattern, using default
+pattern …" twice. Root cause chain: lazy.nvim loads `csv.vim` on
+`FileType` — the builtin `filetypeplugin` runs first (csv.vim not yet on the
+runtimepath) and nvim 0.12's *own* minimal `ftplugin/csv.vim` sets
+`b:did_ftplugin`; lazy then loads the plugin and re-fires `FileType`, but
+chrisbra's ftplugin bails on the `b:did_ftplugin` guard — so it never ran at
+all (no `b:col`, no delimiter init, no `:CSVTabularize`), and its syntax
+script warned on both event fires. Fix: a `FileType csv` autocmd in
+`init.lua` (registered after lazy's handler) that, once per buffer, clears
+`b:did_ftplugin` and re-sources `ftplugin/csv.vim` via `nvim_buf_call`.
+Verified: no warnings, `b:col`, delimiter detection, `:CSVTabularize` and
+ftplugin mappings all work, non-csv buffers unaffected.
+
