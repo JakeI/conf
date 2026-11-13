@@ -20,15 +20,26 @@
 -- normal mode (<leader>zfap = professionalize a paragraph) and selection
 -- mappings in visual mode.
 --
+-- Transport: results come from `opencode run --format json`; only the text of
+-- the final step is considered, and it must carry a machine-checked, nonce-
+-- scoped JSON result envelope. Intermediate text, reasoning and tool events
+-- are excluded; a missing, malformed, empty or stale result leaves the buffer
+-- unchanged. Validation checks transport, not the quality of the model's text.
+-- An action may set a single-line `system:` scalar; it is passed to the run
+-- as a real system instruction through a scoped agent config in a temporary
+-- project directory (the run's cwd); the user's own configuration is never
+-- touched. Standalone runs only: persona actions refuse to continue an
+-- existing session (verified opencode limitation; see M.run).
+--
 -- Variables:
---   vim.g.aipaste_model         model id (default kit/kit.glm-5.3-flash)
+--   vim.g.aipaste_model         model id (default kit/alias.medium-local)
 --   vim.g.aipaste_prompts_file  prompts yaml path
 --   vim.g.aipaste_use_session   true = continue the newest opencode session
 --                               of this project instead of a standalone run
 --   vim.g.aipaste_timeout       seconds until the run is killed (default 180)
 local M = {}
 
-local DEFAULT_MODEL = "kit/kit.glm-5.3-flash"
+local DEFAULT_MODEL = "kit/alias.medium-local"
 
 local function notify(msg, level)
   vim.notify("AIPaste: " .. msg, level or vim.log.levels.WARN)
@@ -120,6 +131,8 @@ local function find_action(name)
   notify(("no action named %s"):format(name), vim.log.levels.ERROR)
   return nil
 end
+
+M._find_action = find_action -- test hook
 
 -- ---------------------------------------------------------------------------
 -- selection handling (same rules as markdown.lua: mark 'v + cursor)
@@ -258,19 +271,192 @@ local function current_session()
   return sessions[1] and sessions[1].id or nil
 end
 
--- parse `opencode run --format json` (jsonl): concat the text parts
-local function parse_run_output(stdout)
-  local out = {}
+M._current_session = current_session -- test hook
+
+-- ---------------------------------------------------------------------------
+-- result transport: isolate the final deliverable
+--
+-- `opencode run --format json` emits a jsonl event stream (observed schema,
+-- opencode v2.3.0): {"type":"step_start"|"text"|"tool_use"|"step_finish"|
+-- "error", "part":{...}}; `opencode run` exits 0 even on error events.
+-- Deliberative interim text, tool progress and reasoning belong to earlier
+-- steps (their step_finish has reason "tool-calls") or to non-text events;
+-- the deliverable is the text of the completed final step (step_finish
+-- reason "stop"; any other reason, a missing finish or trailing events
+-- after the finish mean unfinished/truncated output and are rejected). On
+-- top of that the prompt is extended with a machine-checked output contract: the model must wrap its
+-- final answer in one JSON object carrying a per-run nonce, which is
+-- validated before anything reaches the buffer. A missing, malformed, empty
+-- or stale envelope leaves the buffer unchanged; the raw transcript is never
+-- used as a fallback.
+-- ---------------------------------------------------------------------------
+
+-- per-run nonce for the output contract (overridable in tests). Uses the OS
+-- CSPRNG via uv.random plus a local counter; never reseeds the global Lua RNG
+-- and never repeats within a session.
+local nonce_counter = 0
+function M._nonce()
+  nonce_counter = nonce_counter + 1
+  local ok, bytes = pcall(vim.uv.random, 8)
+  if ok and type(bytes) == "string" and #bytes >= 8 then
+    return (bytes:sub(1, 8):gsub(".", function(c)
+      return string.format("%02x", c:byte())
+    end)) .. "-" .. string.format("%x", nonce_counter)
+  end
+  -- CSPRNG unavailable: high-resolution monotonic clock + counter, still
+  -- without touching the global RNG state
+  local t = vim.fn.reltimefloat(vim.fn.reltime())
+  return string.format("%x-%x", math.floor(t * 1048576) % 2147483647, nonce_counter)
+end
+
+-- the machine-checked output contract, appended to every prompt after the
+-- {text} substitution (so it cannot be displaced by injected selection text)
+local function output_contract(n)
+  return "\n\n--- OUTPUT CONTRACT (machine-checked; overrides any earlier"
+    .. " output instructions) ---\n"
+    .. "When you have finished all work, respond with exactly one JSON object"
+    .. " and nothing else:\n"
+    .. '{"nonce":"' .. n .. '","text":"<the complete final result>"}\n'
+    .. 'Copy the nonce exactly. The "text" value holds the complete final'
+    .. " result only, character for character: preserve every unicode"
+    .. " character, emoji, markdown fence, indentation and newline (escaped"
+    .. " as \\n inside the JSON string). No commentary, summary, preamble or"
+    .. " trailing prose outside the JSON object, and the object must be valid"
+    .. " JSON (escape quotes and backslashes)."
+end
+
+-- collect the text parts per step and track step completion; returns all
+-- steps (arrays of {id, text} plus finished/reason) or nil + a reason.
+-- Streaming updates of one text part (same part id) replace the earlier
+-- version. Text arriving after a finished step opens a new (unfinished)
+-- step, so a truncated or torn stream can never look complete.
+local function parse_events(stdout)
+  local steps, current = {}, nil
+  local function start()
+    current = { finished = false, reason = nil }
+    steps[#steps + 1] = current
+  end
   for line in (stdout .. "\n"):gmatch("([^\n]*)\n") do
     if line:sub(1, 1) == "{" then
       local ok, ev = pcall(vim.json.decode, line)
-      if ok and ev.type == "text" and ev.part and ev.part.text then
-        out[#out + 1] = ev.part.text
+      if ok and type(ev) == "table" then
+        if ev.type == "error" then
+          return nil, type(ev.error) == "table" and ev.error.message
+            or "opencode error event"
+        elseif ev.type == "step_start" then
+          start()
+        elseif ev.type == "step_finish" then
+          if not current then
+            start()
+          end
+          current.finished = true
+          current.reason = type(ev.part) == "table" and ev.part.reason or nil
+        elseif ev.type == "text" and type(ev.part) == "table"
+          and type(ev.part.text) == "string" then
+          if not current or current.finished then
+            start()
+          end
+          local found
+          for _, p in ipairs(current) do
+            if p.id == ev.part.id then
+              p.text = ev.part.text
+              found = true
+              break
+            end
+          end
+          if not found then
+            current[#current + 1] = { id = ev.part.id, text = ev.part.text }
+          end
+        end
       end
     end
   end
-  return (table.concat(out, "\n"):gsub("\n+$", ""))
+  if not steps[#steps] then
+    return nil, "no text events"
+  end
+  return steps
 end
+
+-- extract the nonce-scoped result envelope from the final step's text. The
+-- model may put prose before the object (observed in practice), so candidate
+-- JSON objects are scanned from the end; a single outer markdown fence is
+-- tolerated. Never falls back to the raw text.
+local function extract_result(text, expected_nonce)
+  if type(text) ~= "string" or text == "" then
+    return nil
+  end
+  local payload = text:match("^%s*```[%w]*[ \t]*\r?\n(.*)\r?\n```%s*$") or text
+  local last_brace = nil
+  local positions, i, k = {}, 0, 0
+  while true do
+    i = payload:find("{", i + 1, true)
+    if not i then
+      break
+    end
+    positions[#positions + 1] = i
+  end
+  while true do
+    local p = payload:find("}", k + 1, true)
+    if not p then
+      break
+    end
+    last_brace = p
+    k = p
+  end
+  for k = #positions, 1, -1 do
+    local candidates = { payload:sub(positions[k]) }
+    if last_brace and last_brace > positions[k] then
+      candidates[#candidates + 1] = payload:sub(positions[k], last_brace)
+    end
+    for _, candidate in ipairs(candidates) do
+      local ok, obj = pcall(vim.json.decode, candidate)
+      if ok and type(obj) == "table" and obj.nonce == expected_nonce
+        and type(obj.text) == "string" and obj.text ~= "" then
+        return obj.text
+      end
+    end
+  end
+  return nil
+end
+
+M._output_contract = output_contract -- test hook
+M._parse_events = parse_events -- test hook
+M._extract_result = extract_result -- test hook
+
+-- actions with a `system:` field run through a scoped opencode agent: the
+-- persona becomes a real system instruction (it replaces the provider base
+-- prompt) and all tool use is denied. The agent is defined in a temporary
+-- project configuration and the run is started with that directory as cwd
+-- (the only mechanism verified against opencode v2.3.0: OPENCODE_CONFIG and
+-- OPENCODE_CONFIG_CONTENT do not reach `run` agent discovery, and the user's
+-- own configuration is never touched). Standalone runs only: a scoped agent
+-- cannot be applied to an existing session (see M.run).
+local function scoped_agent(system, n)
+  local dir = vim.fn.tempname() .. ".aipaste"
+  vim.fn.mkdir(dir, "p")
+  local id = "aipaste-" .. n
+  local config = {
+    ["$schema"] = "https://opencode.ai/config.json",
+    agents = {
+      [id] = {
+        description = "AIPaste scoped action agent (temporary)",
+        mode = "primary",
+        -- no hidden:true here: hidden agents cannot be selected via --agent
+        system = system,
+        permissions = { { action = "*", resource = "*", effect = "deny" } },
+      },
+    },
+  }
+  local path = vim.fs.joinpath(dir, "opencode.json")
+  local ok, err = pcall(vim.fn.writefile, { vim.json.encode(config) }, path)
+  if not ok then
+    vim.fn.delete(dir, "rf")
+    return nil, tostring(err)
+  end
+  return { id = id, dir = dir, path = path }
+end
+
+M._scoped_agent = scoped_agent -- test hook
 
 local function finish(result, item, sel)
   if not vim.api.nvim_buf_is_valid(sel.buf) then
@@ -295,32 +481,80 @@ end
 
 -- run `item` on `text`; the result is applied to the recorded selection
 function M.run(item, text, sel)
-  local language = vim.bo[sel.buf].filetype ~= "" and vim.bo[sel.buf].filetype or "plain text"
-  local textwidth = vim.bo[sel.buf].textwidth > 0 and vim.bo[sel.buf].textwidth or 80
+  local buf_valid = vim.api.nvim_buf_is_valid(sel.buf)
+  local language = buf_valid and vim.bo[sel.buf].filetype or ""
+  language = language ~= "" and language or "plain text"
+  local textwidth = buf_valid and vim.bo[sel.buf].textwidth or 0
+  textwidth = textwidth > 0 and textwidth or 80
+  local n = M._nonce()
+  -- the contract is appended after the substitution, so injected text cannot
+  -- displace it; the nonce ties the envelope to this request
   local prompt = substitute(item.prompt, text, language, textwidth)
+    .. output_contract(n)
 
   local argv = { "opencode", "run", "--format", "json" }
   local model = vim.g.aipaste_model or DEFAULT_MODEL
+  local session
   if vim.g.aipaste_use_session then
-    local session = current_session()
-    if session then
-      table.insert(argv, "-s")
-      table.insert(argv, session)
-    else
-      notify("no opencode session found; running standalone", vim.log.levels.INFO)
-    end
+    session = M._current_session()
+  end
+  -- verified against opencode v2.3.0: `run -s <session> --agent` cannot apply
+  -- a scoped agent to an existing session (agent discovery is bound to the
+  -- session's project location) and the attempt PERMANENTLY writes the agent
+  -- onto the session, even when it fails, poisoning later transient
+  -- generations. Fail safe instead: never silently switch to standalone and
+  -- never mutate the user's running session.
+  if session and item.system and item.system ~= "" then
+    notify(("cannot run %q with a system persona in session mode (the scoped"
+      .. " agent cannot reach an existing opencode session); toggle session"
+      .. " mode off (<leader>zr or :AIPasteSession off) for persona actions;"
+      .. " nothing was changed"):format(item.name), vim.log.levels.ERROR)
+    return
+  end
+  if session then
+    table.insert(argv, "-s")
+    table.insert(argv, session)
+  elseif vim.g.aipaste_use_session then
+    notify("no opencode session found; running standalone", vim.log.levels.INFO)
   end
   if not vim.tbl_contains(argv, "-s") then
     argv[#argv + 1] = "--archived" -- scripted one-shots stay out of session lists
   end
   table.insert(argv, "-m")
   table.insert(argv, model)
+
+  -- a `system:` persona is applied as a real system instruction via a scoped
+  -- temporary agent config; actions without `system` keep the default agent
+  local agent, err
+  if item.system and item.system ~= "" then
+    agent, err = scoped_agent(item.system, n)
+    if not agent then
+      notify(("cannot create the scoped agent config: %s"):format(err),
+        vim.log.levels.ERROR)
+      return
+    end
+    table.insert(argv, "--agent")
+    table.insert(argv, agent.id)
+  end
+
   table.insert(argv, prompt)
 
-  notify(("running %q with %s…"):format(item.name, model), vim.log.levels.INFO)
+  -- opencode derives its project location from $PWD, not from the process
+  -- cwd, so both must be aligned when the run uses the temporary project dir
+  -- (otherwise the scoped agent is not discovered)
   local timeout = vim.g.aipaste_timeout or 180
-  vim.system(argv, { text = true, timeout = timeout * 1000 }, function(res)
+  local opts = { text = true, timeout = timeout * 1000 }
+  if agent then
+    opts.cwd = agent.dir
+    opts.env = vim.tbl_extend("force", vim.fn.environ(), { PWD = agent.dir })
+  end
+
+  notify(("running %q with %s…"):format(item.name, model), vim.log.levels.INFO)
+  local ok_spawn, err_spawn = pcall(vim.system, argv, opts, function(res)
     vim.schedule(function()
+      if agent then
+        vim.fn.delete(agent.dir, "rf") -- the config is only needed at startup
+      end
       if res.code ~= 0 then
         local err = (res.stderr or ""):gsub("%s+$", "")
         err = #err > 400 and err:sub(-400) or err
@@ -331,14 +565,45 @@ function M.run(item, text, sel)
         notify(("run failed (%s): %s"):format(why, err), vim.log.levels.ERROR)
         return
       end
-      local out = parse_run_output(res.stdout or "")
-      if out == "" then
-        notify("the model returned no text; nothing was changed", vim.log.levels.ERROR)
+      local steps, why = parse_events(res.stdout or "")
+      if not steps then
+        notify(("run produced no result (%s); nothing was changed"):format(why),
+          vim.log.levels.ERROR)
         return
       end
-      finish(out, item, sel)
+      -- only a completed terminal step counts (observed reasons: "stop" for
+      -- the final deliverable step, "tool-calls" for intermediate ones);
+      -- anything else means unfinished, truncated or cut-off output
+      local final = steps[#steps]
+      if not final.finished or final.reason ~= "stop" then
+        notify(("run produced no result (final step not completed: %s);"
+          .. " nothing was changed"):format(final.reason or "no step-finish"),
+          vim.log.levels.ERROR)
+        return
+      end
+      local texts = {}
+      for _, p in ipairs(steps[#steps]) do
+        texts[#texts + 1] = p.text
+      end
+      local result = extract_result(table.concat(texts, "\n"), n)
+      if not result then
+        -- never insert the raw transcript; show a short preview for diagnosis
+        local peek = table.concat(texts, "\n"):gsub("[\r\n]+", " ")
+        peek = #peek > 200 and "…" .. peek:sub(-200) or peek
+        notify(("the model returned no valid result envelope (%s);"
+          .. " nothing was changed"):format(peek ~= "" and peek or "empty"),
+          vim.log.levels.ERROR)
+        return
+      end
+      finish(result, item, sel)
     end)
   end)
+  if not ok_spawn then
+    if agent then
+      vim.fn.delete(agent.dir, "rf")
+    end
+    notify(("cannot run opencode: %s"):format(err_spawn), vim.log.levels.ERROR)
+  end
 end
 
 -- ---------------------------------------------------------------------------
@@ -454,9 +719,6 @@ local function operator_map(what)
   end
 end
 
--- open the query input box; afterwards the query applies to the selection
--- captured before the input (visual mode ends when the input opens), or in
--- normal mode to a motion the user types next
 function M.input_custom()
   local captured = visual_active() and capture_selection() or nil
   if captured then -- leave visual before the input box steals focus

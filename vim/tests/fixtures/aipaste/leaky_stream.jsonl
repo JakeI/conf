@@ -1,0 +1,12 @@
+{"type":"step_start","timestamp":1,"sessionID":"s","part":{"id":"prt_a","sessionID":"s","messageID":"msg_1","type":"step-start"}}
+{"type":"text","timestamp":2,"sessionID":"s","part":{"id":"prt_b","sessionID":"s","messageID":"msg_1","type":"text","text":"oh the user wants x so I should do y first... let me plan this out and think about which spelling rules apply here.","time":{"start":1,"end":2}}}
+{"type":"tool_use","timestamp":3,"sessionID":"s","part":{"partID":"prt_c","sessionID":"s","messageID":"msg_1","type":"tool","tool":"read","state":{"status":"pending","input":{"path":"/tmp/x"}}}}
+{"type":"step_finish","timestamp":4,"sessionID":"s","part":{"id":"prt_d","sessionID":"s","messageID":"msg_1","type":"step-finish","reason":"tool-calls"}}
+{"type":"reasoning","timestamp":5,"sessionID":"s","part":{"id":"prt_e","sessionID":"s","messageID":"msg_1","type":"reasoning","text":"hidden chain of thought: maybe I am thinking about hyphens far too much"}}
+{"type":"step_start","timestamp":6,"sessionID":"s","part":{"id":"prt_f","sessionID":"s","messageID":"msg_2","type":"step-start"}}
+{"type":"text","timestamp":7,"sessionID":"s","part":{"id":"prt_g","sessionID":"s","messageID":"msg_2","type":"text","text":"I am thinking about whether to split the sentence; actually the comma suffices, so I keep it.","time":{"start":6,"end":7}}}
+{"type":"tool_use","timestamp":8,"sessionID":"s","part":{"partID":"prt_h","sessionID":"s","messageID":"msg_2","type":"tool","tool":"edit","state":{"status":"pending","input":{}}}}
+{"type":"step_finish","timestamp":9,"sessionID":"s","part":{"id":"prt_i","sessionID":"s","messageID":"msg_2","type":"step-finish","reason":"tool-calls"}}
+{"type":"step_start","timestamp":10,"sessionID":"s","part":{"id":"prt_j","sessionID":"s","messageID":"msg_3","type":"step-start"}}
+{"type":"text","timestamp":11,"sessionID":"s","part":{"id":"prt_k","sessionID":"s","messageID":"msg_3","type":"text","text":"Done checking. Here is the corrected text:\n{\"nonce\":\"__NONCE__\",\"text\":\"The quick brown fox jumps over the lazy dog — café ∇ ≤ 🚀\"}","time":{"start":10,"end":11}}}
+{"type":"step_finish","timestamp":12,"sessionID":"s","part":{"id":"prt_l","sessionID":"s","messageID":"msg_3","type":"step-finish","reason":"stop"}}

@@ -13,4 +13,8 @@ local paste = require("aipaste")
 paste.setup()
 assert(vim.fn.exists(":AIPaste") == 2, "AIPaste command was not installed")
 assert(vim.fn.maparg("<leader>zf", "n") ~= "", "operator mapping missing")
+assert(vim.fn.maparg("<leader>zg", "n") ~= "", "proofreading operator missing")
+assert(vim.fn.maparg("<leader>zg", "x") ~= "", "proofreading selection mapping missing")
+assert(vim.tbl_contains(paste.complete_actions("Correct"), "Correct Grammar and spelling"),
+  "proofreading action missing from actual Lua prompt parser")
 print("startup: all Lua modules parse; Advanced Paste setup and operator mapping pass")

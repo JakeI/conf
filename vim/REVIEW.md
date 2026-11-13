@@ -615,3 +615,44 @@ script warned on both event fires. Fix: a `FileType csv` autocmd in
 Verified: no warnings, `b:col`, delimiter detection, `:CSVTabularize` and
 ftplugin mappings all work, non-csv buffers unaffected.
 
+## Advanced Paste: final-result isolation and proofreading (2026-11-13)
+
+The user's default model remains `kit/alias.medium-local`. The missing `end`
+in the operator-mapping factory is restored; `tests/startup.lua` checks all Lua
+modules parse, and `tests/startup_config.py` opens Markdown, TeX and CSV with the
+real configuration.
+
+The old JSONL parser concatenated every assistant text event, including interim
+deliberation. It now accepts only a completed final step (`step_finish` reason
+`stop`) and extracts a request-nonce-bound JSON result envelope. Only its `text`
+field is applied. Reasoning/tool/intermediate events, errors reported with exit
+code zero, truncated streams, wrong nonces and malformed/empty results leave the
+buffer unchanged. Legitimate Unicode, indentation, code fences and trailing
+newlines in the result are preserved. This validates the transport, not the
+linguistic correctness of whatever a model puts inside the result.
+
+`Correct Grammar and spelling` is available in the picker, through
+`:AIPaste Correct Grammar and spelling`, and on `<leader>zg` (selection or
+operator). Its prompt retains all eleven proofreading rules, including minimal
+intervention, names, German conventions, literal content, Unicode and original
+structure; the clarified time convention is `HH:mm`.
+
+The optional prompt-file `system:` scalar is a real system persona, not a user
+prompt prefix. It uses a temporary project-local OpenCode agent with all tools
+denied; neither the user's project/global settings nor default model is edited.
+The subprocess cwd and `PWD` are aligned for agent discovery, and temporary
+configuration is removed on success, failure or spawn error.
+
+OpenCode v2.3.0 cannot apply such a temporary agent to an existing session:
+continuation looks up agents in the session's project and can retain a missing
+agent reference even when selection fails. Persona actions therefore explicitly
+refuse continuation rather than damage a running session or silently drop its
+context. Use `:AIPasteSession off` for proofreading. Existing non-persona actions
+retain their session behavior.
+
+Persistent verification: `tests/aipaste_output.lua` (89 mocked checks),
+`tests/proofreading_prompt.py` (12 static policy checks), startup tests, and the
+opt-in `tests/proofreading_live.lua` (two synthetic English/German cases through
+the actual action and unchanged default model). The live cases passed exact
+minimal corrections while preserving proper names, mathematical Unicode and
+emoji; this small sample is not a general model-quality guarantee.

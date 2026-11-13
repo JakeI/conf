@@ -1,0 +1,32 @@
+[
+  {
+    "name": "English minimal correction",
+    "input": "I has two cat.",
+    "expected": "I have two cats."
+  },
+  {
+    "name": "German proper names and mathematical Unicode",
+    "input": "Jochen Illerhaus vom IRS am KIT hat das Ergebniss α ≤ β geprüft. 👩🏽‍💻",
+    "expected": "Jochen Illerhaus vom IRS am KIT hat das Ergebnis α ≤ β geprüft. 👩🏽‍💻"
+  },
+  {
+    "name": "Acceptable informal voice and existing dash",
+    "input": "Looks good to me — cheers!",
+    "expected": "Looks good to me — cheers!"
+  },
+  {
+    "name": "Literal names remain literal",
+    "input": "I saved teh file as `teh_result.csv` in `/tmp/teh/`.\n\nUse `teh_fn(x)` and keep ∇, ∂, ∈, ≤, ≥, α, β and ❤️.",
+    "expected": "I saved the file as `teh_result.csv` in `/tmp/teh/`.\n\nUse `teh_fn(x)` and keep ∇, ∂, ∈, ≤, ≥, α, β and ❤️."
+  },
+  {
+    "name": "Existing consistent German number and date conventions",
+    "input": "Am 13.11.2026 wurden 1.234,56 Euro überwiesen.\nAm 14.11.2026 wurden 2.345,67 Euro überwiesen.",
+    "expected": "Am 13.11.2026 wurden 1.234,56 Euro überwiesen.\nAm 14.11.2026 wurden 2.345,67 Euro überwiesen."
+  },
+  {
+    "name": "Layout is not editorial permission",
+    "input": "- I has a result.\n- The result is final.\n\n    alpha = 3.14\n",
+    "expected": "- I have a result.\n- The result is final.\n\n    alpha = 3.14\n"
+  }
+]
