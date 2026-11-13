@@ -15,11 +15,18 @@
 --        (c**2 / c^2 → c^2, sqrt(x) → \sqrt{x}, alpha → \alpha, ...)
 --
 -- Pipeline: LaTeX/Typst/CSV → pdf → ghostscript bbox (natural size) →
--- gs -sDEVICE=pngalpha at a density chosen so the PNG has exactly the
--- display pixel size (crisp, no rescaling) → composite over a semi-white
--- backdrop (default 40% opaque white) → kitty graphics protocol (chunked
--- base64).  Placements are put at the cursor or in one of the four window
--- corners; :MathPreviewFull renders near-fullscreen.
+-- gs -sDEVICE=pngalpha at a density chosen so the content PNG has exactly
+-- the display pixel size (crisp, no rescaling) → ONE ImageMagick pass
+-- composites the content centered over a rounded card: semi-white body
+-- (default 40% opaque white), thin muted border, antialiased rounded
+-- corners → kitty graphics protocol (chunked base64).  Every subject gets
+-- the same card (real content, hourglass/Σ/bug icons, error hints); the
+-- card is always drawn at display pixel size, so border/padding stay
+-- screen-pixel thin under raster scaling and zoom.  Placements are put at
+-- the cursor or in one of the four window corners; :MathPreviewFull
+-- renders near-fullscreen, centered in the ACTIVE window's buffer text
+-- viewport (line-number/sign/fold columns, winbar, split origin and
+-- statusline respected).
 --
 -- Latency: the compiled pdf is cached in M.state, so zoom changes re-run
 -- only ghostscript (+ the backdrop composite) — no LaTeX recompile.  While
@@ -83,6 +90,21 @@
 --                               hover) are displayed than 1:1 pixels
 --                               (default 5, further multiplied by the zoom;
 --                               clamped to fit the window)
+--   vim.g.mathpreview_padding  frame padding between border and content in
+--                              screen pixels (default 12, clamped 0..200)
+--   vim.g.mathpreview_border_width  frame border thickness in screen pixels
+--                              (default 1, clamped 0..40; 0 = no border)
+--   vim.g.mathpreview_border_radius  rounded corner radius in pixels
+--                              (default 8, capped at half the frame size)
+--   vim.g.mathpreview_border_color  border color as "#rgb" or "#rrggbb"
+--                              (default: muted "#7f8c9f")
+--   vim.g.mathpreview_margin   free margin between the framed image and the
+--                              window's text area in text cells (default 1,
+--                              clamped 0..50)
+--   vim.g.mathpreview_cell     cell size override as {width, height} in
+--                              pixels or "WxH"; checked before the cached
+--                              CSI 16t query result and before querying
+--                              (clamped 1..512)
 --   vim.g.mathpreview_timeout   per-command timeout in seconds (default 15)
 --   vim.g.mathpreview_idle_timeout  seconds after leaving a subject until the
 --                               displayed image is removed (Σ idle icon shows
@@ -146,6 +168,72 @@ local function raster_scale()
   return tonumber(gvar("raster_scale", 5)) or 5
 end
 M._raster_scale = raster_scale -- test hook
+
+-- ---------------------------------------------------------------------------
+-- frame geometry (runtime-adjustable, all values clamped to sane bounds)
+-- ---------------------------------------------------------------------------
+-- Every previewed image is shown on a composited "card": the content sits
+-- centered on a canvas of content + 2*(padding + border_width) pixels, the
+-- card body is the semi-white backdrop (g:mathpreview_bg_alpha) with
+-- antialiased rounded corners, stroked by a thin muted border.
+
+local function clamp_int(v, default, lo, hi)
+  local n = tonumber(v)
+  if not n or n ~= n then
+    return default
+  end
+  n = math.floor(n)
+  if n < lo then
+    return lo
+  end
+  if n > hi then
+    return hi
+  end
+  return n
+end
+
+-- padding inside the border and the border thickness, both in screen px
+local function frame_style()
+  return clamp_int(gvar("padding", 12), 12, 0, 200),
+    clamp_int(gvar("border_width", 1), 1, 0, 40)
+end
+M._frame_style = frame_style -- test hook
+
+-- border color: "#rrggbb" (or "#rgb", expanded); muted fallback otherwise
+local function frame_color()
+  local c = gvar("border_color", nil)
+  if type(c) == "string" then
+    if c:match("^#[0-9a-fA-F]+$") and #c == 7 then
+      return c:lower()
+    end
+    local r, g, b = c:match("^#(%x)(%x)(%x)$")
+    if r then
+      return ("#%s%s%s%s%s%s"):format(r, r, g, g, b, b):lower()
+    end
+  elseif c == nil then
+    local ok, hl = pcall(api.nvim_get_hl, 0, { name = "FloatBorder", link = false })
+    if ok and type(hl.fg) == "number" then
+      return ("#%06x"):format(hl.fg)
+    end
+  end
+  return "#7f8c9f"
+end
+M._frame_color = frame_color -- test hook
+
+-- rounded corner radius, capped at half the (outer) frame size so the
+-- roundrectangle draw stays valid even for tiny frames
+local function frame_radius(w, h)
+  local r = clamp_int(gvar("border_radius", 8), 8, 0, 1000)
+  local cap = math.floor(math.min(w, h) / 2)
+  return math.min(r, math.max(0, cap))
+end
+M._frame_radius = frame_radius -- test hook
+
+-- external margin between the framed image and the text viewport, in cells
+local function margin_cells()
+  return clamp_int(gvar("margin", 1), 1, 0, 50)
+end
+M._margin_cells = margin_cells -- test hook
 
 function M.zoom_set(z)
   z = tonumber(z)
@@ -235,13 +323,10 @@ local write_retries = 0
 local write_drop_warned = false
 
 -- The queue holds atomic units split at kitty APC boundaries: every
--- ESC_G ... ST sequence stays inside one unit, so a part-written APC can
--- never be interleaved with the TUI's own screen updates (which nvim emits
--- between timer ticks of the queue pump), and a failed write can only ever
--- drop whole control sequences, never tear one mid-packet.  Our largest APC
--- is one 4096-byte base64 transmit chunk (~4.2 kB total), so units stay
--- small enough for tty writes; anything larger would still be kept whole
--- and retried via the short-write path (see write_step).
+-- ESC_G ... ST sequence starts in one write unit instead of being deliberately
+-- split across timer ticks. Payloads leave room for framing under a typical
+-- 4 KiB write budget. Short writes still need ordered retries; this is not a
+-- guarantee of OS-level atomicity or exclusion against the TUI's writer.
 local function split_apc_units(data)
   if not data:find(ESC_G, 1, true) then
     return { data }
@@ -297,10 +382,9 @@ local function write_step()
   else
     -- EAGAIN / queue full ("EAGAIN: resource temporarily unavailable"):
     -- retry from the event loop, the terminal drains asynchronously.  On a
-    -- hard error (or when the terminal never accepts the unit again) drop
-    -- whole remaining units — queue entries are complete APC packets, so
-    -- the stream stays aligned and the terminal parser never sees a torn
-    -- control sequence.
+    -- hard error (or exhausted retries) abandon the remaining output and
+    -- report it. A prior short write may already have exposed part of an APC;
+    -- do not claim that dropping its remainder restores terminal state.
     local msg = (not ok) and tostring(written) or tostring(err or "")
     if msg:find("EAGAIN", 1, true) or msg:find("EWOULDBLOCK", 1, true) then
       write_retries = write_retries + 1
@@ -377,9 +461,30 @@ local Q_TTY = query_cmd('</dev/tty', 'printf "\\033[16t" >/dev/tty 2>/dev/null')
 local Q_STDIN = 'p=$(tty 2>/dev/null); '
   .. query_cmd('< "$p"', 'printf "\\033[16t" >&2')
 
+local warned_cell = false
+
 function M.cell_size()
   if M._cell_override then
     return M._cell_override
+  end
+  -- public override is checked BEFORE the cache: it must bypass both the
+  -- cached query result and the query itself
+  local ov = gvar("cell", nil)
+  if ov then
+    local w, h
+    if type(ov) == "table" then
+      w, h = tonumber(ov[1]), tonumber(ov[2])
+    elseif type(ov) == "string" then
+      w, h = ov:match("^(%d+)%s*x%s*(%d+)$")
+      w, h = tonumber(w), tonumber(h)
+    end
+    if w and h and w > 0 and h > 0 then
+      return { clamp_int(w, 10, 1, 512), clamp_int(h, 20, 1, 512) }
+    end
+    if not warned_cell then
+      warned_cell = true
+      notify("invalid g:mathpreview_cell (use {width, height} or \"WxH\")")
+    end
   end
   if cell_cache then
     return cell_cache
@@ -439,7 +544,7 @@ end
 -- ---------------------------------------------------------------------------
 -- kitty graphics: transmit (chunked base64) / place / delete
 -- ---------------------------------------------------------------------------
-local CHUNK = 4096
+local CHUNK = 3072 -- leave room for APC framing within a 4 KiB write budget
 
 -- returns the full escape sequence for transmitting a PNG (testable)
 function M.transmit(id, png)
@@ -521,11 +626,18 @@ local reset_icon_flags -- forward declaration (defined with the icons)
 
 local function id_base()
   if M._id_base == 0 then
-    -- seed from wall clock + monotonic time so concurrent nvim sessions
-    -- never share a range; [2^26, ~2.2e9] stays clear of small ids that
-    -- other applications use and fits the protocol's 32-bit id
-    math.randomseed((os.time() * 1000 + math.floor(uv.hrtime() / 1000)) % 2147483647)
-    M._id_base = 67108864 + math.random(0, 268435455) * 8
+    -- Avoid small application IDs without reseeding Lua's shared RNG.
+    -- Random namespacing greatly reduces collisions; the protocol does not
+    -- provide an exclusive client-owned namespace.
+    local ok, bytes = pcall(uv.random, 4)
+    local slot
+    if ok and type(bytes) == "string" and #bytes == 4 then
+      local a, b, c, d = bytes:byte(1, 4)
+      slot = ((a * 256 + b) * 256 + c) * 256 + d
+    else
+      slot = math.floor(uv.hrtime() / 1000) + uv.os_getpid() * 2654435761
+    end
+    M._id_base = 67108864 + (slot % 268435456) * 8
   end
   return M._id_base
 end
@@ -617,21 +729,54 @@ end
 -- ---------------------------------------------------------------------------
 -- geometry (pure helpers, injectable for tests)
 -- ---------------------------------------------------------------------------
-local MARGIN_CELLS = 1
+-- pixel rect of a window's BUFFER TEXT viewport, from the raw getwininfo
+-- fields: winrow/wincol (1-based screen position of the window's top-left
+-- corner, tabline included), width/height (which exclude the statusline
+-- and, for height, the winbar), textoff (sign/line-number/fold columns in
+-- front of the text) and winbar (the winbar row sits between the window
+-- origin and the first buffer row)
+function M._win_viewport_px(winrow, wincol, width, height, textoff, winbar,
+    cellw, cellh)
+  textoff = textoff or 0
+  local x = (wincol - 1 + textoff) * cellw
+  local y = (winrow - 1 + ((winbar == 1) and 1 or 0)) * cellh
+  local w = math.max(1, (width or 1) - textoff) * cellw
+  local h = math.max(1, height or 1) * cellh
+  return x, y, w, h
+end
 
--- current window's pixel rect on the terminal
-function M._window_px()
+-- current window's buffer text viewport in terminal pixels (gutter-aware:
+-- active split origin, number/sign/fold columns, winbar; statusline is
+-- already excluded by the window height).  Floating windows report their
+-- own screen position and textoff.
+function M._window_px(win)
   local cw, chh = unpack(M.cell_size())
-  local pos = api.nvim_win_get_position(0)
-  return pos[2] * cw, pos[1] * chh,
-    api.nvim_win_get_width(0) * cw, api.nvim_win_get_height(0) * chh
+  local wid = win and (win == 0 and fn.win_getid() or win) or fn.win_getid()
+  local info = fn.getwininfo(wid)
+  info = info and info[1] or nil
+  if not info then
+    return 0, 0, cw, chh -- window vanished: bounded fallback
+  end
+  return M._win_viewport_px(info.winrow, info.wincol, info.width,
+    info.height, info.textoff, info.winbar, cw, chh)
+end
+
+-- content budget inside a viewport: the external margin (text cells) and
+-- the frame (padding + border on both sides) are subtracted BEFORE any
+-- scaling; never negative/NaN even for tiny windows
+function M._content_avail(vw, vh, cellw, cellh)
+  local pad, bw = frame_style()
+  local margin = margin_cells()
+  return math.max(1, vw - 2 * (cellw * margin + pad + bw)),
+    math.max(1, vh - 2 * (cellh * margin + pad + bw))
 end
 
 -- corner idx (0..3: UR, LR, LL, UL) for an image of w×h px inside win.
 -- Index 0 is the default (upper RIGHT); cycle order UR → LR → LL → UL.
 function M._corner_pos(idx, w, h, win, cellw, cellh)
-  local m = cellw * MARGIN_CELLS
-  local mv = cellh * MARGIN_CELLS
+  local n = margin_cells()
+  local m = cellw * n
+  local mv = cellh * n
   local xs = { win.x + m, win.x + win.w - w - m }
   local ys = { win.y + mv, win.y + win.h - h - mv }
   local i = idx % 4
@@ -641,6 +786,95 @@ function M._corner_pos(idx, w, h, win, cellw, cellh)
   x = math.min(math.max(x, win.x + m), win.x + win.w - cellw)
   y = math.min(math.max(y, win.y + mv), win.y + win.h - cellh)
   return x, y
+end
+
+-- center a dw×dh canvas in a viewport at (vx, vy) sized vw×vh; clamped so
+-- the top-left stays at/below the viewport origin for oversized images
+function M._center_in(vx, vy, vw, vh, dw, dh)
+  return vx + math.max(0, math.floor((vw - dw) / 2)),
+    vy + math.max(0, math.floor((vh - dh) / 2))
+end
+
+-- ---------------------------------------------------------------------------
+-- frame card drawing (ImageMagick argv builders, pure for tests)
+-- ---------------------------------------------------------------------------
+-- outer framed canvas size for a content image of cw×ch px
+local function frame_outer(cw, ch)
+  local pad, bw = frame_style()
+  return cw + 2 * (pad + bw), ch + 2 * (pad + bw)
+end
+M._frame_outer = frame_outer -- test hook
+
+-- argv that draws the card (semi-white rounded body + border) onto an
+-- empty w×h canvas; the stroked path is inset by bw/2 so the border lies
+-- fully inside the canvas
+function M._card_argv(w, h)
+  local _, bw = frame_style()
+  local color = frame_color()
+  local r = frame_radius(w, h)
+  local inset = bw / 2
+  local args = {
+    "-size", ("%dx%d"):format(w, h), "xc:none",
+    "-fill", ("rgba(255,255,255,%g)")
+      :format(math.min(math.max(bg_alpha(), 0), 1)),
+  }
+  if bw > 0 then
+    args[#args + 1] = "-stroke"
+    args[#args + 1] = color
+    args[#args + 1] = "-strokewidth"
+    args[#args + 1] = tostring(bw)
+  end
+  args[#args + 1] = "-draw"
+  args[#args + 1] = ("roundrectangle %g,%g %g,%g %g,%g"):format(
+    inset, inset, w - 1 - inset, h - 1 - inset, r, r)
+  return args
+end
+
+-- full convert argv compositing the content (content_args produce exactly
+-- one image: a file path or a scaled/drawn canvas) centered over the card
+function M._decorate_argv(content_args, cw, ch, out)
+  local W, H = frame_outer(cw, ch)
+  local args = { "convert", "(" }
+  for _, a in ipairs(M._card_argv(W, H)) do
+    args[#args + 1] = a
+  end
+  args[#args + 1] = ")"
+  args[#args + 1] = "("
+  for _, a in ipairs(content_args) do
+    args[#args + 1] = a
+  end
+  args[#args + 1] = ")"
+  args[#args + 1] = "-gravity"
+  args[#args + 1] = "center"
+  args[#args + 1] = "-compose"
+  args[#args + 1] = "over"
+  args[#args + 1] = "-composite"
+  -- Clip the content too: with zero padding it can otherwise cover the
+  -- rounded card's transparent corners.
+  local radius = frame_radius(W, H)
+  for _, a in ipairs({
+    "(", "-size", ("%dx%d"):format(W, H), "xc:none",
+    "-fill", "white", "-stroke", "none", "-draw",
+    ("roundrectangle 0,0 %d,%d %d,%d"):format(W - 1, H - 1, radius, radius),
+    ")", "-alpha", "on", "-compose", "DstIn", "-composite",
+  }) do
+    args[#args + 1] = a
+  end
+  args[#args + 1] = out
+  return args
+end
+
+-- read back a decorated png; returns data, outer w, h or nil
+local function read_decorated(path)
+  local d = readfile(path)
+  local w, h
+  if d then
+    w, h = png_dims(d)
+  end
+  if d and w then
+    return d, w, h
+  end
+  return nil
 end
 
 -- pixels per LaTeX point: one 12pt em is drawn one cell tall
@@ -1194,48 +1428,43 @@ end
 -- render pipeline
 -- ---------------------------------------------------------------------------
 -- pdf → [bbox for full mode] → gs -sDEVICE=pngalpha at the density that
--- matches the display size → composite over the semi-white backdrop → png.
+-- matches the display size → ONE convert pass compositing the content over
+-- the rounded frame card (semi-white body + muted border) → png.
 -- Runs on the *cached* pdf for zoom changes, so re-renders skip LaTeX.
 local function pdf_to_png(pdf, mode, seq, cb)
   local dir = M._workdir(seq)
   local png = dir .. "/out.png"
-  local bgpng = dir .. "/out_bg.png"
+  local framed = dir .. "/out_framed.png"
 
-  -- composite the transparent pngalpha output over a white backdrop at
-  -- g:mathpreview_bg_alpha opacity (0 = skip, fully transparent background)
+  -- draw the card at display dimensions and composite the content into it
+  -- (one pass: body fill at bg_alpha, border stroke, rounded clipping)
   local function finish(w, h)
-    local a = bg_alpha()
-    local src = png
-    if a > 0 then
-      run({
-        "convert", "-size", ("%dx%d"):format(w, h),
-        ("xc:rgba(255,255,255,%g)"):format(a),
-        png, "-compose", "over", "-composite", bgpng,
-      }, seq, function(res)
-        if res_ok(res) then
-          local d = readfile(bgpng)
-          local w2, h2
-          if d then w2, h2 = png_dims(d) end
-          if d and w2 then
-            src = bgpng
-            w, h = w2, h2
-          end
-        end
-        local data = readfile(src)
-        if data then
-          cb(data, w, h)
-        else
-          cb(nil, "gs produced no png")
-        end
-      end)
-      return
-    end
-    local data = readfile(src)
-    if data then
-      cb(data, w, h)
-    else
-      cb(nil, "gs produced no png")
-    end
+    -- Corner previews can also exceed a split's viewport. Fit the content
+    -- inside the frame budget in the existing composite pass (and cover
+    -- fullscreen rounding/minimum-density limits without another gs run).
+    local _, _, vw, vh = M._window_px()
+    local cw, ch = unpack(M.cell_size())
+    local aw, ah = M._content_avail(vw, vh, cw, ch)
+    local scale = math.min(1, aw / w, ah / h)
+    local dw, dh = math.max(1, math.floor(w * scale)), math.max(1, math.floor(h * scale))
+    local content = { "(", png, "-resize", ("%dx%d!"):format(dw, dh), ")" }
+    run(M._decorate_argv(content, dw, dh, framed), seq, function(res)
+      local d, W, H
+      if res_ok(res) then
+        d, W, H = read_decorated(framed)
+      end
+      if d then
+        cb(d, W, H)
+        return
+      end
+      -- decoration failed: fall back to the undecorated content
+      local data = readfile(png)
+      if data then
+        cb(data, w, h)
+      else
+        cb(nil, "gs produced no png")
+      end
+    end)
   end
 
   local function to_png(density, refit)
@@ -1260,10 +1489,9 @@ local function pdf_to_png(pdf, mode, seq, cb)
       if refit and mode == "full" then
         -- gs may round the size slightly beyond the window: render once
         -- more at a lower density so fullscreen really fits
-        local _, _, ww, wh = M._window_px()
+        local _, _, vw, vh = M._window_px()
         local cw, chh = unpack(M.cell_size())
-        local availw = ww - 2 * cw * MARGIN_CELLS
-        local availh = wh - 2 * chh * MARGIN_CELLS
+        local availw, availh = M._content_avail(vw, vh, cw, chh)
         if w > availw or h > availh then
           to_png(density * math.min(availw / w, availh / h), false)
           return
@@ -1282,10 +1510,10 @@ local function pdf_to_png(pdf, mode, seq, cb)
       if x0 then
         local wpt = tonumber(x1) - tonumber(x0) + 2
         local hpt = tonumber(y1) - tonumber(y0) + 2
-        local wx, _, ww, wh = M._window_px()
+        local _, _, vw, vh = M._window_px()
         local cw, chh = unpack(M.cell_size())
-        density = 72 * ppp * M._fit_scale(wpt, hpt, ppp,
-          ww - 2 * cw * MARGIN_CELLS, wh - 2 * chh * MARGIN_CELLS)
+        local availw, availh = M._content_avail(vw, vh, cw, chh)
+        density = 72 * ppp * M._fit_scale(wpt, hpt, ppp, availw, availh)
       else
         -- bbox failed: fall back to natural size
         density = 72 * ppp
@@ -1313,7 +1541,6 @@ local function render_vector(subject, mode, seq, cb)
   end
   os.remove(pdf)
   os.remove(dir .. "/out.png")
-  os.remove(dir .. "/out_bg.png")
   local src, cmd
   if subject.kind == "latex" then
     local doc = M._latex_document(subject.code,
@@ -1383,15 +1610,15 @@ local function render_vector(subject, mode, seq, cb)
 end
 
 -- raster / svg: dimensions → display size (raster_scale × zoom, clamped to
--- fit the window) → png.  Upscaling is done by the terminal via the kitty
--- c=/r= placement parameters; downscaling by convert (fewer bytes to
--- transmit, better filtering).
--- displayed footprint in screen cells so c=/r= land on whole cells
+-- the content budget of the active viewport) → ONE convert pass that scales
+-- the source to the display size and composites it over the frame card.
+-- The card is drawn at display pixel size, so border/padding never get
+-- stretched by the image scale (no kitty c=/r= scaling of a framed png).
+-- displayed content footprint in display pixels
 function M._raster_display(w, h, mode)
-  local _, _, ww, wh = M._window_px()
+  local _, _, vw, vh = M._window_px()
   local cw, chh = unpack(M.cell_size())
-  local availw = ww - 2 * cw * MARGIN_CELLS
-  local availh = wh - 2 * chh * MARGIN_CELLS
+  local availw, availh = M._content_avail(vw, vh, cw, chh)
   local scale
   if mode == "full" then
     scale = math.min(availw / w, availh / h)
@@ -1401,91 +1628,86 @@ function M._raster_display(w, h, mode)
       scale = math.min(availw / w, availh / h)
     end
   end
-  local cols = math.max(1, math.floor(w * scale / cw + 0.5))
-  local rows = math.max(1, math.floor(h * scale / chh + 0.5))
-  cols = math.min(cols, math.max(1, math.floor(availw / cw + 0.5)))
-  rows = math.min(rows, math.max(1, math.floor(availh / chh + 0.5)))
-  return cols * cw, rows * chh, cols, rows
+  local dw = math.min(availw, math.max(1, math.floor(w * scale + 0.5)))
+  local dh = math.min(availh, math.max(1, math.floor(h * scale + 0.5)))
+  return dw, dh
 end
 
 local function render_raster(subject, mode, seq, cb)
   local path = subject.path
 
-  -- convert any non-PNG source to PNG (kitty f=100 needs PNG)
-  local function as_png(src, src_data, on_data)
-    if is_png(src_data) then
-      on_data(src_data)
+  -- the framed png at display size: scale the source to the content size
+  -- (aspect preserved by construction of dw/dh) and composite the card in
+  -- the same convert pass
+  local function dims_known(w, h)
+    if not w or not h or w <= 0 or h <= 0 then
+      cb(nil, "cannot determine image size")
       return
     end
-    local out = M._workdir(seq) .. "/as_png.png"
-    run({ "convert", src, out }, seq, function(res)
-      if not res_ok(res) then
+    local dw, dh = M._raster_display(w, h, mode)
+    local framed = M._workdir(seq) .. "/framed.png"
+    run(M._decorate_argv(
+      { "(", path, "-resize", ("%dx%d!"):format(dw, dh), ")" },
+      dw, dh, framed), seq, function(res)
+      local d, W, H
+      if res_ok(res) then
+        d, W, H = read_decorated(framed)
+      end
+      if not d then
         cb(nil, "convert failed")
         return
       end
-      local data = readfile(out)
-      if not data then
-        cb(nil, "convert produced no png")
-        return
-      end
-      on_data(data)
+      cb(d, W, H, { dw = W, dh = H, nw = w, nh = h })
     end)
   end
 
-  local function dims_known(w, h)
-    local dw, dh, cols, rows = M._raster_display(w, h, mode)
-    local cw, chh = unpack(M.cell_size())
-    local info = {
-      dw = dw, dh = dh, cols = cols, rows = rows,
-      center = (mode == "full"), nw = w, nh = h,
-    }
-
-    if subject.kind == "svg" then
-      -- render at the target display width: crisp vector scaling
-      local out = M._workdir(seq) .. "/svg.png"
+  if subject.kind == "svg" then
+    -- render at the target display width: crisp vector scaling, then the
+    -- same frame pass over the rendered png
+    local svgpng = M._workdir(seq) .. "/svg.png"
+    run({ "identify", "-format", "%w %h", path }, seq, function(res)
+      local w, h
+      if res and res.stdout then
+        w, h = res.stdout:match("(%d+)%s+(%d+)")
+      end
+      w, h = tonumber(w), tonumber(h)
+      if not w or not h or w <= 0 or h <= 0 then
+        cb(nil, "cannot determine image size")
+        return
+      end
+      local dw, dh = M._raster_display(w, h, mode)
       run({ "rsvg-convert", "--keep-aspect-ratio", "-w", tostring(dw),
-        "-o", out, path }, seq, function(res)
-        if not res_ok(res) then
+        "-o", svgpng, path }, seq, function(res2)
+        if not res_ok(res2) then
           cb(nil, "rsvg-convert failed")
           return
         end
-        local data = readfile(out)
-        if not data then
+        local data = readfile(svgpng)
+        local pw, ph
+        if data then
+          pw, ph = png_dims(data)
+        end
+        if not data or not pw then
           cb(nil, "rsvg-convert produced no png")
           return
         end
-        local pw, ph = png_dims(data) or dw, dh
-        cb(data, pw, ph, info)
+        -- frame the rendered svg png (already at display size)
+        local framed = M._workdir(seq) .. "/framed.png"
+        run(M._decorate_argv({ "(", svgpng, ")" }, pw, ph, framed), seq,
+          function(res3)
+            local d, W, H
+            if res_ok(res3) then
+              d, W, H = read_decorated(framed)
+            end
+            if not d then
+              cb(nil, "convert failed")
+              return
+            end
+            cb(d, W, H, { dw = W, dh = H, nw = w, nh = h })
+          end)
       end)
-      return
-    end
-
-    if dw < w or dh < h then
-      -- display smaller than the source: downscale for real
-      local out = M._workdir(seq) .. "/resized.png"
-      run({ "convert", path, "-resize", ("%dx%d"):format(dw, dh), out }, seq, function(res)
-        if not res_ok(res) then
-          cb(nil, "convert failed")
-          return
-        end
-        local data = readfile(out)
-        if not data then
-          cb(nil, "convert produced no png")
-          return
-        end
-        local pw, ph = png_dims(data) or dw, dh
-        info.dw, info.dh = pw, ph
-        info.cols = math.max(1, math.ceil(pw / cw))
-        info.rows = math.max(1, math.ceil(ph / chh))
-        cb(data, pw, ph, info)
-      end)
-      return
-    end
-    -- 1:1 or upscaled: transmit at natural size, the terminal scales
-    as_png(path, readfile(path), function(data)
-      local pw, ph = png_dims(data) or w, h
-      cb(data, pw, ph, info)
     end)
+    return
   end
 
   -- dimensions: PNG IHDR, else ImageMagick identify
@@ -1551,13 +1773,9 @@ local ICON_SIGMA = {
 -- (hourglass, bug, sigma; error hints get fresh real-image ids per failure)
 local function icon_def(id, args)
   local path = tmpdir() .. ("/icon%d.png"):format(id)
-  -- NB: `unpack` must go last in a table constructor (Lua truncates it to
-  -- one value otherwise), so build the argv explicitly
-  local argv = { "convert" }
-  for _, a in ipairs(args) do
-    argv[#argv + 1] = a
-  end
-  argv[#argv + 1] = path
+  -- the icon canvas (44x44) is framed by the shared card in the SAME
+  -- convert pass: generated once at setup, reused from the terminal cache
+  local argv = M._decorate_argv(args, 44, 44, path)
   local ok = pcall(vim.fn.system, argv)
   if not ok or vim.v.shell_error ~= 0 then
     return nil
@@ -1611,20 +1829,17 @@ local function state_key(st)
     .. "\0" .. cur_zoom()
 end
 
--- where an image of dw×dh px goes for the given mode
-local function placement_pos(mode, center, dw, dh)
-  local wx, wy, ww, wh = M._window_px()
-  local cw, chh = unpack(M.cell_size())
+-- where a framed canvas of dw×dh px goes for the given mode.  Full mode is
+-- ALWAYS centered in the active buffer's text viewport (raster, vector,
+-- icons alike); corner mode keeps the four-corner cycle.
+local function placement_pos(mode, dw, dh)
+  local wx, wy, vw, vh = M._window_px()
   if mode == "full" then
-    if center then
-      -- raster fullscreen: centered in the window
-      return wx + math.max(0, math.floor((ww - dw) / 2)),
-        wy + math.max(0, math.floor((wh - dh) / 2))
-    end
-    return wx + cw * MARGIN_CELLS, wy + chh * MARGIN_CELLS
+    return M._center_in(wx, wy, vw, vh, dw, dh)
   end
+  local cw, chh = unpack(M.cell_size())
   return M._corner_pos(M._corner, dw, dh,
-    { x = wx, y = wy, w = ww, h = wh }, cw, chh)
+    { x = wx, y = wy, w = vw, h = vh }, cw, chh)
 end
 
 -- re-place the current image (same id; the data must still be owned —
@@ -1637,7 +1852,7 @@ local function place_state()
   if not M._owned[st.id] then
     return
   end
-  local x, y = placement_pos(st.mode, st.center, st.dw, st.dh)
+  local x, y = placement_pos(st.mode, st.dw, st.dh)
   transition(st.id, nil, x, y, st.cols, st.rows, "real", nil)
 end
 
@@ -1658,12 +1873,7 @@ local function show_icon(icon, mode, seq, opts)
     M._visible = false
     return
   end
-  local dw, dh = icon.w, icon.h
-  local st = M.state
-  if not opts.own_dims and st and st.dw and st.mode == mode then
-    dw, dh = st.dw, st.dh
-  end
-  local x, y = placement_pos(mode, nil, dw, dh)
+  local x, y = placement_pos(mode, icon.w, icon.h)
   -- retransmit only when the data is not cached in the terminal (never
   -- shown before, or freed by a teardown since)
   local png = nil
@@ -1718,8 +1928,9 @@ local function wrap60(s, width)
   return table.concat(out, "\n")
 end
 
--- short "LaTeX: ..." hint image via convert label: (fast, no LaTeX)
-local function error_hint_image(err_lines, dir)
+-- short "LaTeX: ..." hint image via convert label: (fast, no LaTeX), then
+-- the same frame card as every other subject
+local function error_hint_image(err_lines, dir, seq, cb)
   local path = (dir or tmpdir()) .. "/errhint.png"
   local parts = {}
   for i, l in ipairs(err_lines) do
@@ -1735,21 +1946,33 @@ local function error_hint_image(err_lines, dir)
     "label:" .. text, path,
   })
   if not ok or vim.v.shell_error ~= 0 then
-    return nil
+    cb(nil)
+    return
   end
-  local data = readfile(path)
-  local w, h
-      if data then w, h = png_dims(data) end
-  if not data or not w then
-    return nil
+  local data, w, h = read_decorated(path)
+  if not data then
+    cb(nil)
+    return
   end
-  -- regenerated per failure under a fresh id: always retransmitted (the
-  -- previous hint's data is freed by the orphan sweep once unplaced)
-  return { id = next_real_id(), png = data, w = w, h = h, shown = true }
+  -- frame the hint in the same card as real content (async: one convert)
+  local framed = (dir or tmpdir()) .. "/errhint_framed.png"
+  run(M._decorate_argv({ "(", path, ")" }, w, h, framed), seq, function(res)
+    local d, W, H
+    if res_ok(res) then
+      d, W, H = read_decorated(framed)
+    end
+    if not d then
+      -- fall back to the undecorated hint
+      d, W, H = data, w, h
+    end
+    -- regenerated per failure under a fresh id: always retransmitted (the
+    -- previous hint's data is freed by the orphan sweep once unplaced)
+    cb({ id = next_real_id(), png = d, w = W, h = H, shown = true })
+  end)
 end
 
-local function on_render_failure(msg, opts, seq)
-  local mode = M.state and M.state.mode or "corner"
+local function on_render_failure(msg, opts, seq, mode)
+  mode = mode or (M.state and M.state.mode) or "corner"
   local dir = M._workdir(seq)
   M._gen_icons()
   -- replace the hourglass with the bug icon at the same position
@@ -1757,10 +1980,14 @@ local function on_render_failure(msg, opts, seq)
   -- then try a short error-hint image from the LaTeX log
   local errs = M._extract_log_error(dir .. "/out.log")
   if errs then
-    local hint = error_hint_image(errs, dir)
-    if hint then
-      show_icon(hint, mode, seq, { own_dims = true, force_transmit = true })
-    end
+    error_hint_image(errs, dir, seq, function(hint)
+      if seq ~= M._seq then
+        return -- superseded meanwhile: never resurrect
+      end
+      if hint then
+        show_icon(hint, mode, seq, { force_transmit = true })
+      end
+    end)
   end
   -- the failed render owns the display now (no stale state left behind)
   M.state = nil
@@ -1834,7 +2061,7 @@ local function leave_subject()
   M._seq = M._seq + 1 -- an in-flight render belongs to the left subject
   M._pending = nil
   M._gen_icons()
-  show_icon(icons.sigma, "corner", M._seq, { own_dims = true })
+  show_icon(icons.sigma, "corner", M._seq)
   arm_idle()
 end
 
@@ -1890,7 +2117,7 @@ function M.preview(opts)
       M._pending = nil
     end
     if not png then
-      on_render_failure(w, opts, seq)
+      on_render_failure(w, opts, seq, mode)
       return
     end
     local prev_id = M.state and M.state.id or nil
@@ -1907,10 +2134,9 @@ function M.preview(opts)
       pdf = info and info.pdf or nil,
       dir = info and info.dir or nil,
       subject = subject, kind = subject.kind,
-      center = info and info.center or nil,
     }
     M.state = st
-    local x, y = placement_pos(mode, st.center, st.dw, st.dh)
+    local x, y = placement_pos(mode, st.dw, st.dh)
     emit_image(png, st.id, x, y, st.cols, st.rows, prev_id)
     M._clean_workdirs(st.dir)
     if not opts.silent then
@@ -1919,9 +2145,10 @@ function M.preview(opts)
   end)
 end
 
--- re-render the current image (zoom change): raster re-scales in the
--- terminal (same image data, no retransmit); vector re-runs only ghostscript
--- on the cached pdf — no LaTeX recompile
+-- re-render the current image (zoom change): raster/svg re-decorate at the
+-- new display size with ONE convert pass (border/padding stay screen-pixel
+-- thin, so they must not scale with the image); vector re-runs only
+-- ghostscript + the card pass on the cached pdf — no LaTeX recompile
 function M.rerender()
   local st = M.state
   if not st then
@@ -1932,10 +2159,28 @@ function M.rerender()
   -- does not mistake the re-rendered image for a changed subject
   st.key = state_key(st)
   if st.kind == "raster" or st.kind == "svg" then
-    local dw, dh, cols, rows = M._raster_display(st.nw or st.w, st.nh or st.h, st.mode)
-    st.dw, st.dh, st.cols, st.rows = dw, dh, cols, rows
-    place_state()
-    vim.cmd("redraw")
+    render_raster(st.subject, st.mode, seq, function(png, w, h, info)
+      if seq ~= M._seq then
+        return
+      end
+      if not png then
+        on_render_failure(w, { silent = true }, seq, st.mode)
+        return
+      end
+      local prev_id = st.id
+      st.id = next_real_id()
+      st.w, st.h = w, h
+      st.dw = (info and info.dw) or w
+      st.dh = (info and info.dh) or h
+      st.nw = (info and info.nw) or w
+      st.nh = (info and info.nh) or h
+      st.cols, st.rows = nil, nil
+      local x, y = placement_pos(st.mode, st.dw, st.dh)
+      emit_image(png, st.id, x, y, nil, nil, prev_id)
+      -- raster workdirs hold nothing worth caching
+      M._clean_workdirs(nil)
+      vim.cmd("redraw")
+    end)
     return
   end
   if not st.pdf or fn.filereadable(st.pdf) ~= 1 then
@@ -1946,7 +2191,7 @@ function M.rerender()
       return
     end
     if not png then
-      on_render_failure(w, { silent = true }, seq)
+      on_render_failure(w, { silent = true }, seq, st.mode)
       return
     end
     local prev_id = st.id
@@ -1954,8 +2199,8 @@ function M.rerender()
     st.w, st.h = w, h
     st.dw, st.dh = w, h
     st.cols, st.rows = nil, nil
-    local x, y = placement_pos(st.mode, st.center, st.dw, st.dh)
-    emit_image(png, st.id, x, y, st.cols, st.rows, prev_id)
+    local x, y = placement_pos(st.mode, st.dw, st.dh)
+    emit_image(png, st.id, x, y, nil, nil, prev_id)
     -- keep the workdir holding the cached pdf, drop the re-render's own
     M._clean_workdirs(st.dir)
     vim.cmd("redraw")

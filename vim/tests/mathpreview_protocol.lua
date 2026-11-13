@@ -888,9 +888,19 @@ T("APC unit splitter: control sequences never split, order preserved, bounded", 
       max_len = #u
     end
   end
-  assert_true(max_len <= 4600,
-    "units stay bounded (one 4096-byte base64 chunk + framing), got " .. max_len)
+  assert_true(max_len <= 4096,
+    "complete framed units stay below a 4 KiB write budget, got " .. max_len)
   assert_true(#units >= 4, "large transmit is split at APC boundaries")
+end)
+
+T("allocating preview IDs does not reseed Lua's shared RNG", function()
+  math.randomseed(1976)
+  local expected = { math.random(), math.random(), math.random() }
+  math.randomseed(1976)
+  M._gen_icons()
+  for _, value in ipairs(expected) do
+    assert_eq(math.random(), value, "image namespacing must not change global RNG")
+  end
 end)
 
 T("full lifecycle march: content/hourglass/content/Sigma/cached/error/clear/cycle", function()

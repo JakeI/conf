@@ -681,3 +681,28 @@ transitions, error states, cached re-placement and clear during compilation.
 The corrected lifecycle passes all twelve scenarios; the original module fails
 all twelve. These persistent semantic tests supersede the earlier transient
 `/tmp` tests and their inadequate string-only assertions.
+
+## MathPreview: framed cards and buffer-centered fullscreen (2026-11-13)
+
+Content, hourglass, Sigma, bug and error hints share a single composited PNG
+card: 12 px internal padding, a 1 px rounded border (radius 8 px), the existing
+40%-opaque white body, and a one-cell external margin. The default border
+follows `FloatBorder` when available, otherwise muted `#7f8c9f`.
+
+Settings: `vim.g.mathpreview_padding`, `mathpreview_border_width`,
+`mathpreview_border_radius`, `mathpreview_border_color` and
+`mathpreview_margin` (external margin in cells). Border and padding are drawn
+at display pixel size, so raster upscaling does not stretch them. A rounded
+mask clips content as well as the backdrop, including when padding is zero.
+
+All fullscreen subjects are centered in the active split's buffer-text
+viewport, excluding sign/number/fold columns, winbar and statusline. Frame and
+margin are deducted before fitting. Oversized corner vectors are also fitted
+inside that budget. The public `vim.g.mathpreview_cell` override now actually
+bypasses the terminal query and cache (`{width, height}` or `"WxH"`).
+
+Verification: fourteen layout scenarios with real Neovim split windows and
+mocked compilers, including a winbar origin check against the first rendered
+buffer character; thirteen protocol/lifecycle scenarios; and seven real
+ImageMagick pixel checks for exact inset, body opacity, border opacity,
+unaltered content and transparent rounded corners.
