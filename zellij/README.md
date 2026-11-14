@@ -45,8 +45,13 @@ of the built-in bar (which hard-codes the branding and parentheses). It keeps th
 native compact layout and swap layouts, so the layout shortcuts still work.
 
 The bar has a plain cyan session name, flat numbered tabs on charcoal, a subtle
-blue highlight on the active tab, and a Berlin-local clock on the right. There
-are no powerline arrows or session-name parentheses. Normal mode is hidden;
+blue highlight on the active tab, and a Berlin-local clock on the right. A clickable
+`N running` callout at the far right opens the native session manager. It counts
+the current and detached running sessions, excludes exited/resurrectable sessions,
+and refreshes every two seconds. Existing keybindings, including prefix `S` for
+the fzf session picker, are unchanged.
+
+There are no powerline arrows or session-name parentheses. Normal mode is hidden;
 `PREFIX`, `SCROLL`, etc. appear only while those modes are active. Tab names can
 still be clicked to switch. With many tabs, the active tab and nearby tabs stay
 visible; `+N` indicates omitted tabs. Formatting/colors are all in `config.kdl`.
@@ -55,8 +60,10 @@ visible; `+N` indicates omitted tabs. Formatting/colors are all in `config.kdl`.
 killing existing work is not necessary. Zellij downloads and caches the pinned
 plugin from GitHub on first use. If a permission prompt appears, click the
 bar and press `y` to approve. Upstream zjstatus requests application-state read,
-application-state change and command-running permissions. This configuration
-does **not** use command widgets or run external commands from the bar.
+application-state change and command-running permissions. The only command widget
+is the local session counter: `zellij-session.sh count` reads `zellij list-sessions`.
+Its click action launches/focuses the built-in session manager. No project commands
+or data-server connections are run from the bar.
 
 ## Starting from the command line
 

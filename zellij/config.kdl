@@ -213,7 +213,7 @@ copy_on_select true
 plugins {
     // Replace only the compact bar, keeping the built-in compact/swap layouts.
     // The built-in bar hard-codes its branding and session-name parentheses.
-    // Pinned release; Zellij downloads/caches it on first use. No command widgets.
+    // Pinned release; Zellij downloads/caches it on first use.
     compact-bar location="https://github.com/dj95/zjstatus/releases/download/v0.25.0/zjstatus.wasm" {
         color_bg "#1b1e24"
         color_fg "#d8dee9"
@@ -222,7 +222,7 @@ plugins {
         color_active_bg "#2b3d50"
 
         format_left "#[fg=$accent,bg=$bg,bold] {session} #[fg=$muted,bg=$bg]| {tabs}"
-        format_right "{mode}{datetime}"
+        format_right "{mode}{datetime}{command_sessions}"
         format_space "#[bg=$bg]"
         format_hide_on_overlength "true"
         format_precedence "lrc"
@@ -254,6 +254,13 @@ plugins {
         datetime "#[fg=$muted,bg=$bg] {format} "
         datetime_format "%H:%M"
         datetime_timezone "Europe/Berlin"
+
+        // Live local session count; clicking opens the native session manager.
+        command_sessions_command "bash -c 'exec \"$HOME/conf/zellij/zellij-session.sh\" count'"
+        command_sessions_format "#[fg=$accent,bg=$bg] {stdout} "
+        command_sessions_interval "2"
+        command_sessions_rendermode "static"
+        command_sessions_clickaction "zellij action launch-or-focus-plugin --floating --move-to-focused-tab zellij:session-manager"
 
         // Leave pane frames under Zellij's control, not the status plugin's.
         hide_frame_for_single_pane "false"

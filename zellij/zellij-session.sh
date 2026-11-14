@@ -181,6 +181,11 @@ switch_session() {
     zellij action switch-session -- "$selected"
 }
 
+session_count() {
+    load_sessions
+    printf '%s running\n' "${#sessions[@]}"
+}
+
 cycle_target() {
     local delta=$1 i count=${#sessions[@]}
     ((count > 1)) || return 1
@@ -287,6 +292,7 @@ case "${1:-}" in
     start) start_session ;;
     new) new_session ;;
     switch) switch_session ;;
+    count) session_count ;;
     previous) cycle_session -1 ;;
     next) cycle_session 1 ;;
     rename) rename_session ;;
@@ -294,5 +300,5 @@ case "${1:-}" in
     close-pane) close_pane ;;
     close-tab) close_tab ;;
     reload) reload_config ;;
-    *) printf 'Usage: %s {start|new|switch|previous|next|rename|kill|close-pane|close-tab|reload}\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s {start|new|switch|count|previous|next|rename|kill|close-pane|close-tab|reload}\n' "$0" >&2; exit 2 ;;
 esac

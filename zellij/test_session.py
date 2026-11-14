@@ -125,6 +125,7 @@ class SessionTests(unittest.TestCase):
             input=self.state.get("keypress", "y" if self.state.get("confirm") else "n"),
         )
         self.assertEqual(result.returncode, expected, result.stderr)
+        self.stdout = result.stdout
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
     def run_helper(self, action, expected=0, cwd=None):
@@ -301,6 +302,27 @@ class SessionTests(unittest.TestCase):
         self.state["sessions"] = []
         calls = self.run_helper("switch")
         self.assertFalse(any(call[0] == "fzf" for call in calls))
+
+    def test_count_includes_running_sessions_and_excludes_exited(self):
+        self.state["sessions"] += [{"name": "with spaces"}, {"name": "old", "exited": True}]
+        calls = self.run_helper("count")
+        self.assertEqual(self.stdout, "3 running\n")
+        self.assertEqual(calls, [["zellij", "list-sessions", "--no-formatting"]])
+
+    def test_count_one_session(self):
+        self.state["sessions"] = [{"name": "first"}]
+        self.run_helper("count")
+        self.assertEqual(self.stdout, "1 running\n")
+
+    def test_count_no_running_sessions(self):
+        self.state["sessions"] = [{"name": "old", "exited": True}]
+        self.run_helper("count")
+        self.assertEqual(self.stdout, "0 running\n")
+
+    def test_count_empty_session_list(self):
+        self.state["sessions"] = []
+        self.run_helper("count")
+        self.assertEqual(self.stdout, "0 running\n")
 
     def test_rename_preserves_root(self):
         self.remember("first", "/synthetic/root")
