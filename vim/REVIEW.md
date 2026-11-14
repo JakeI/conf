@@ -528,9 +528,10 @@ Images are placed next to the cursor and cycle through the four corners with
   -halt-on-error` → pdf → (`gs -sDEVICE=bbox` in fullscreen mode) →
   `gs -sDEVICE=pngalpha` at density `72*(cell_h/12)*zoom` (zoom default 2.0,
   `vim.g.mathpreview_zoom`) so the PNG has `zoom` pixels per screen pixel;
-  the result is composited over a white background at `1 -
-  vim.g.mathpreview_bg_alpha` opacity (default 0.4 → ~60% transparent, 0
-  skips the composite). The compiled PDF is cached in the preview state, so
+  the result is composited over a white background at
+  `vim.g.mathpreview_bg_alpha` opacity (default 0.9 since 2026-11-14, very
+  slightly transparent; 0 skips the composite). The compiled PDF is cached in
+  the preview state, so
   zoom changes re-run only gs. Compile failure triggers one retry with a
   minimal preamble (greek/tikz extras can clash). Only the latest render
   proceeds; results of superseded requests are dropped. Delete-all, the
@@ -775,3 +776,57 @@ against the frozen baseline), 13 protocol, 15 layout, 7 real pixel checks,
 8 offline suites via `tests/run.py`, real-pty suites (sim 10, real 8, real
 through Zellij 9) and serial benchmarks with per-run compiler-count
 assertions (`bench_mathpreview.py --pipeline-only`).
+
+## MathPreview: web renderer, hourglass placement fix, card alpha (2026-11-14)
+
+**Fast web rendering path.** Plain LaTeX subjects (not tables, not TikZ) can
+now render through node + MathJax instead of a real TeX compile:
+`g:mathpreview_engine` selects `auto` (default; web first after an existing
+tex-cache hit, loud web failure → exactly one real TeX attempt), `web`
+(always web; failure shows the bug icon) or `tex` (the untouched original
+pipeline). The renderer is `web/mathweb.js` (mathjax-full, `AllPackages` minus
+the silent-failure `noerrors`/`noundefined` packages, **physics added
+explicitly** — `\qty`, `\dv`, `\grad`, vector macros all work; parse errors,
+unknown macros and unknown environments fail LOUDLY so `auto` can fall
+back). It emits a standalone SVG (`fontCache: "local"`), sized from the
+MathJax viewBox (thousandths-of-em), rasterized by `rsvg-convert` and then run
+through the same card composite. The SVG is cached zoom-independent (it is
+vector), so zoom re-renders re-run only rsvg + composite — never node.
+
+Measured (warm uncached medians, `tests/results/webpilot-{tex,web,auto}.md`):
+
+| fixture | tex | web | auto |
+|---|---:|---:|---:|
+| simple | 999 | **565** | 617 |
+| aligned | 1221 | **629** | — |
+| greek-unicode (custom greek.sty macros) | 3020 | fails loudly (by design) | 4530 (tex fallback) |
+
+Caveats by design: MathJax is an approximation — no `\usepackage`, no TikZ,
+no personal macros, so unknown-macro/Unicode-heavy subjects pay a ~0.5 s
+failed web attempt before the TeX fallback in `auto` mode. The LaTeX preamble
+settings do not apply to the web path. `M._clear_web_cache()` drops the SVG
+cache.
+
+**Hourglass misplacement fix.** `_place_seq` used to skip the forward CUP
+whenever `cursor_cell()` (`screenpos`) transiently returned row 0 — the
+placement then landed at the terminal cursor instead of the computed corner
+(the equation itself near the top-left = the reported "inset from upper-left"
+hourglass; it jumped to the right spot once the real image's placement ran
+with a resolvable cursor). The forward CUP is now emitted unconditionally
+(the placement target derives from window geometry, never from the cursor);
+only the cursor-restore CUP stays conditional. `M._last_place` records the
+last placement for diagnostics. Red-proved against the frozen baseline
+(speed suite `place_seq always emits the forward CUP`).
+
+**Card transparency.** The card body default was 40 % opaque white; the
+pre-card design had no body at all, so the card read as a solid white slab.
+The default is now `g:mathpreview_bg_alpha = 0.9` (very slightly transparent,
+frame/border unchanged); 0 still means a fully transparent body.
+
+Verification: speed suite grew to 57 scenarios (web engine switch, delimiters
+stripping, loud-failure fallback, cached-svg rerender, invalid-engine
+warn-once, forward-CUP red-proof); a real-pty scenario drives the REAL
+node+MathJax pipeline end to end (correct corner, zoom re-render without
+node); `tests/web_smoke.lua` (run.py suite #5) exercises the real web render
+in headless nvim; real-pty suites now sim 10 / real 9 (incl. web) / through
+Zellij.

@@ -27,13 +27,20 @@ nvim --headless -u NONE -i NONE -n -l tests/frame_pixels.lua
 
 `mathpreview_speed.lua` covers preamble-mode selection (auto/full/minimal),
 the pdflatex fast path, recoverable-failure fallback classification, the
-fls-validated bounded compile cache and engine-identity memoization. The
-protocol and layout suites pin `preamble_mode="full"` — engine selection is
-the speed suite's job.
+fls-validated bounded compile cache and engine-identity memoization, the web
+rendering path (`g:mathpreview_engine` switch, delimiter stripping, the
+loud-failure tex fallback, cached-svg zoom rerenders) and the unconditional
+forward CUP in `_place_seq`. The protocol and layout suites pin
+`preamble_mode="full"` and `mathpreview_engine="tex"` — engine selection is
+the speed suite's job. `web_smoke.lua` (part of `run.py`) renders through the
+REAL node+MathJax+rsvg pipeline in headless nvim; it needs `web/node_modules`
+(`cd web && npm install`) and adds ~2 s.
 
 The `sim` suite still uses a real Neovim TUI and ImageMagick; it avoids TeX
 compilation. The `real` suite requires the locally installed TeX/Ghostscript
-toolchain. Neither suite sends text to an AI provider.
+toolchain and now includes a scenario driving the REAL web pipeline
+(node+MathJax → svg → rsvg-convert, correct corner placement, zoom re-render
+without node). Neither suite sends text to an AI provider.
 
 Measured performance benchmarks (real compilers, serial only):
 
@@ -44,6 +51,10 @@ python3 tests/bench_mathpreview.py --pipeline-only \
 python3 tests/bench_mathpreview.py --compare tests/results/<a>.json \
     tests/results/<b>.json
 ```
+
+Add `--gvars '{"mathpreview_engine":"web"}'` (or `"tex"` / `"auto"`) to pin a
+renderer for a run; web runs assert ≥1 node invocation per uncached render
+and zero node invocations per cached rerender (the svg is zoom-independent).
 
 Every uncached sample asserts at least one real compiler invocation and zoom
 2.0; every cached rerender asserts zero compilers and zoom 2.25; the first
