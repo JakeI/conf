@@ -118,8 +118,9 @@
 --                               (default 2; the natural 12pt math height is
 --                               drawn zoom*one cell tall)
 --   vim.g.mathpreview_bg_alpha  opacity of the white backdrop the rendered
---                               formula is composited over (default 0.4;
---                               0 = transparent body; frame/clipping remain)
+--                               formula is composited over (default 0.9 =
+--                               very slightly transparent; 0 = fully
+--                               transparent body; frame/clipping remain)
 --   vim.g.mathpreview_raster_scale how much larger raster images (png/jpg
 --                               hover) are displayed than 1:1 pixels
 --                               (default 5, further multiplied by the zoom;
@@ -196,7 +197,7 @@ M._cur_zoom = cur_zoom -- test hook
 
 -- white backdrop opacity for rendered formulas (0 = skip the composite)
 local function bg_alpha()
-  return tonumber(gvar("bg_alpha", 0.4)) or 0
+  return tonumber(gvar("bg_alpha", 0.9)) or 0
 end
 M._bg_alpha = bg_alpha -- test hook
 
@@ -654,6 +655,14 @@ end
 -- movement by the placement), then move the cursor back to where nvim
 -- thinks it is.  cols/rows (raster images) additionally scale the image to
 -- that many screen cells (kitty c=/r=).
+--
+-- The forward CUP is emitted UNCONDITIONALLY: (row0, col0) derives from the
+-- window geometry alone, never from the cursor.  cursor_cell() can fail
+-- transiently (screenpos row 0, e.g. around folds / auto-trigger timing);
+-- skipping the forward CUP in that case would place the image at the
+-- terminal cursor instead — an equation in the upper area then shows the
+-- hourglass slightly inset from the upper-left until the render replaces
+-- it.  Only the cursor-restore CUP stays conditional.
 function M._place_seq(id, x, y, cols, rows)
   local cw, chh = unpack(M.cell_size())
   x = math.max(0, math.floor(x + 0.5))
@@ -668,13 +677,14 @@ function M._place_seq(id, x, y, cols, rows)
   end
   local out = {}
   local cr, cc = cursor_cell()
-  if cr then
-    out[#out + 1] = string.format("\27[%d;%dH", row0, col0)
-  end
+  out[#out + 1] = string.format("\27[%d;%dH", row0, col0)
   out[#out + 1] = gcmd(params)
   if cr then
     out[#out + 1] = string.format("\27[%d;%dH", cr, cc)
   end
+  -- diagnostic: last placement sequence and whether the cursor was known
+  M._last_place = { id = id, row0 = row0, col0 = col0,
+    x = x, y = y, cursor = cr and { cr, cc } or nil }
   return table.concat(out)
 end
 

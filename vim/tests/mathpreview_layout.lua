@@ -498,8 +498,9 @@ T("card argv: defaults, border off, color fallback, decorate structure", functio
   -- defaults: 12px padding, 1px border, radius 8, muted color
   local a = M._card_argv(46, 36)
   assert_eq(a[2], "46x36", "card canvas size")
-  assert_eq(a[3], "xc:none", "transparent base for alpha 0.4 body")
-  assert_eq(a[5], "rgba(255,255,255,0.4)", "body keeps bg alpha 0.4")
+  assert_eq(a[3], "xc:none", "transparent base for the semi-opaque body")
+  assert_eq(a[5], "rgba(255,255,255,0.9)", "body keeps default bg alpha 0.9")
+  assert_eq(M._bg_alpha(), 0.9, "default body alpha: very slightly transparent")
   local joined = table.concat(a, "\0")
   assert_true(joined:find("#7f8c9f", 1, true), "muted default border color")
   assert_true(joined:find("strokewidth\0" .. "1", 1, true), "1px border")
