@@ -289,6 +289,7 @@ local function reset_world()
     vim.g["mathpreview_" .. name] = nil
   end
   vim.g.mathpreview_idle_timeout = 0 -- Sigma stays; no teardown timer
+  vim.g.mathpreview_preamble_mode = "full" -- geometry, not engine selection
 end
 
 -- unique scratch dir for fixture files (cleaned at suite end)
@@ -610,6 +611,32 @@ T("g overrides: padding/border/radius/margin clamps + mathpreview_cell", functio
   c = M.cell_size()
   assert_eq(c[1], 12, "cache still used after the override is gone")
   assert_eq(queries, 1, "no second query")
+end)
+
+T("native cell metadata: field order, invalid values, override and cache priority", function()
+  need("_cell_from_winsize")
+  local convert = M._cell_from_winsize
+  assert_eq(vim.inspect(convert(40, 140, 1680, 920)), "{ 12, 23 }",
+    "winsize fields are rows, cols, pixel WIDTH, pixel HEIGHT")
+  assert_true(convert(40, 140, 0, 0) == nil, "no pixel metadata")
+  assert_true(convert(0, 140, 1680, 920) == nil, "no rows")
+  assert_true(convert(40, 0, 1680, 920) == nil, "no cols")
+  assert_true(convert(40, 140, 1000000, 920) == nil, "implausible cell size")
+  M._cell_override = nil
+  local native_calls, queries = 0, 0
+  M._native_cell = function()
+    native_calls = native_calls + 1
+    return { 12, 23 }
+  end
+  M._query_cell = function() queries = queries + 1; error("unnecessary CSI query") end
+  vim.g.mathpreview_cell = { 14, 28 }
+  assert_eq(M.cell_size()[1], 14, "public override precedes native")
+  assert_eq(native_calls, 0, "override avoids ioctl")
+  vim.g.mathpreview_cell = nil
+  assert_eq(M.cell_size()[2], 23, "native cell used")
+  assert_eq(M.cell_size()[1], 12, "native result cached")
+  assert_eq(native_calls, 1, "native queried once")
+  assert_eq(queries, 0, "native result avoids CSI")
 end)
 
 -- 5. real windows: gutter-aware viewport in asymmetric splits

@@ -77,15 +77,49 @@
 --                               (default tex/latex/markdown/pandoc/typst/
 --                               python/julia)
 --   vim.g.mathpreview_preamble  extra LaTeX preamble lines for the wrapper
---                               document (multi-line string)
+--                               document (multi-line string).  When set, the
+--                               auto profile keeps the FULL XeLaTeX wrapper
+--                               (user packages are never silently replaced)
+--   vim.g.mathpreview_preamble_mode  LaTeX wrapper profile:
+--                               'auto' (default) compiles conservative
+--                               known-safe ASCII content (standard macros/
+--                               environments only, allowlist-probed) with a
+--                               light amsmath+amssymb wrapper under pdfLaTeX
+--                               (~0.9 s vs ~2.6 s full XeLaTeX) and falls
+--                               back ONCE to the full XeLaTeX wrapper when a
+--                               compile failure could plausibly be fixed by
+--                               it (missing macro/package; plain syntax
+--                               errors are not retried).  Unicode, custom
+--                               macros, tikz, custom preamble and tables
+--                               with non-ASCII cells keep the full wrapper.
+--                               'full' always uses the original full XeLaTeX
+--                               wrapper.  'minimal' explicitly uses the
+--                               light wrapper (no automatic upgrade:
+--                               greek.sty macros/Unicode are NOT guaranteed
+--                               to compile there).  Invalid values warn once
+--                               and behave as 'auto'.
+--   vim.g.mathpreview_cache_size  how many compiled PDFs are kept for
+--                               session reuse (default 8, 0 disables).
+--                               Reuse is keyed by the compile identity
+--                               (subject + profile/engine/preamble settings,
+--                               never zoom/frame/mode) and re-validated
+--                               against the -recorder out.fls INPUT file
+--                               stats, so editing greek.sty/tikz.tex in
+--                               place invalidates while unrelated texdir
+--                               changes do not.  M._clear_compile_cache()
+--                               drops it explicitly (benchmarks/profilers
+--                               should also set cache_size = 0 to measure
+--                               true first renders).  Resolved engine
+--                               executables are memoized per session
+--                               (exepath is slow on large texlive bin dirs);
+--                               M._clear_engine_cache() re-resolves them.
 --   vim.g.mathpreview_texdir    tex dir on TEXINPUTS (default "~/conf/tex")
 --   vim.g.mathpreview_zoom      display size multiplier for LaTeX renders
 --                               (default 2; the natural 12pt math height is
 --                               drawn zoom*one cell tall)
 --   vim.g.mathpreview_bg_alpha  opacity of the white backdrop the rendered
 --                               formula is composited over (default 0.4;
---                               0 = fully transparent background, skips the
---                               composite step)
+--                               0 = transparent body; frame/clipping remain)
 --   vim.g.mathpreview_raster_scale how much larger raster images (png/jpg
 --                               hover) are displayed than 1:1 pixels
 --                               (default 5, further multiplied by the zoom;
@@ -97,14 +131,17 @@
 --   vim.g.mathpreview_border_radius  rounded corner radius in pixels
 --                              (default 8, capped at half the frame size)
 --   vim.g.mathpreview_border_color  border color as "#rgb" or "#rrggbb"
---                              (default: muted "#7f8c9f")
+--                              (default: FloatBorder fg, else "#7f8c9f")
 --   vim.g.mathpreview_margin   free margin between the framed image and the
 --                              window's text area in text cells (default 1,
 --                              clamped 0..50)
 --   vim.g.mathpreview_cell     cell size override as {width, height} in
 --                              pixels or "WxH"; checked before the cached
---                              CSI 16t query result and before querying
+--                              native tty metadata and cached query result
 --                              (clamped 1..512)
+--   vim.g.mathpreview_query_timeout  each of two CSI fallback attempts in
+--                              seconds (default 0.1, clamped 0.01..1). Linux
+--                              tty pixel metadata bypasses the query entirely.
 --   vim.g.mathpreview_timeout   per-command timeout in seconds (default 15)
 --   vim.g.mathpreview_idle_timeout  seconds after leaving a subject until the
 --                               displayed image is removed (Σ idle icon shows
@@ -424,47 +461,73 @@ end
 M._emit = raw_out
 
 -- ---------------------------------------------------------------------------
--- cell size (CSI 16t query via a short-lived child process)
+-- cell size (native tty metadata, then bounded CSI 16t fallback)
 -- ---------------------------------------------------------------------------
--- Why a child process: nvim's TUI consumes terminal query responses (CSI 16t)
--- in its own input parser – they never reach vim.on_key handlers.  But while
--- Lua blocks inside io.popen's read, nvim's event loop is suspended and stops
--- reading the tty, so a child can query /dev/tty (or stdin) and read the
--- response without racing nvim for the input queue.  The round trip is a few
--- ms; the child gives up after 1 s (only reached when the terminal does not
--- answer at all) and we fall back to a default.  The result is cached until
--- :resize.
+-- Native pixel metadata needs no process, query or input race. With a separate
+-- Neovim TUI process, blocking Lua does not stop the TUI reading CSI responses;
+-- it can beat the query child to the reply. Neither on_key nor TermResponse
+-- exposed that reply in the tested build. Cache the result until VimResized.
 local cell_cache = nil
 
--- The query is retried once when no response arrives: terminals answer every
--- query, and multiplexers (zellij) occasionally drop the first response while
--- they are busy writing screen updates.  Both attempts happen inside the same
--- io.popen block, so the event loop stays suspended the whole time.
+-- Retry once, with a short configurable limit for each attempt.
 --
 -- timeout --foreground is essential: plain `timeout` puts the child into a
 -- new process group, and a background process reading the tty is SIGTTIN-
 -- stopped – dd would hang until timeout kills it and the query would ALWAYS
 -- come up empty (1.2 s of dead time per session, wrong cell size afterwards).
 local function query_cmd(read_fd, send)
-  local dd = 'timeout --foreground 0.6 dd bs=64 count=1 2>/dev/null ' .. read_fd
+  local timeout = tonumber(gvar("query_timeout", 0.1)) or 0.1
+  if timeout ~= timeout then timeout = 0.1 end
+  timeout = math.min(1, math.max(0.01, timeout))
+  local dd = ('timeout --foreground %.3f dd bs=64 count=1 2>/dev/null '):format(timeout)
+    .. read_fd
   return send .. '; o=$(' .. dd .. ' | od -An -tu1); '
     .. 'if [ -z "$o" ]; then ' .. send .. '; o=$(' .. dd .. ' | od -An -tu1); fi; '
     .. 'printf "%s\\n" "$o"'
 end
 
-local Q_TTY = query_cmd('</dev/tty', 'printf "\\033[16t" >/dev/tty 2>/dev/null')
-
 -- io.popen("r") redirects the child's stdout to the pipe, so the query must
 -- go out via stderr (inherited = the tty).  nvim's stdin carries the
 -- O_NONBLOCK flag of the TUI's uv handle, so the child reopens the tty by
 -- name (fresh fd, blocking) before reading the response.
-local Q_STDIN = 'p=$(tty 2>/dev/null); '
-  .. query_cmd('< "$p"', 'printf "\\033[16t" >&2')
+function M._cell_from_winsize(rows, cols, pixel_w, pixel_h)
+  if not rows or not cols or not pixel_w or not pixel_h
+      or rows <= 0 or cols <= 0 or pixel_w <= 0 or pixel_h <= 0 then
+    return nil
+  end
+  local w, h = math.floor(pixel_w / cols + 0.5), math.floor(pixel_h / rows + 0.5)
+  if w ~= w or h ~= h or w < 1 or h < 1 or w > 512 or h > 512 then return nil end
+  return { w, h }
+end
+
+local winsize_ffi
+function M._native_cell()
+  if #api.nvim_list_uis() == 0 or uv.os_uname().sysname ~= "Linux" then return nil end
+  if not winsize_ffi then
+    local ok, ffi = pcall(require, "ffi")
+    if not ok then return nil end
+    pcall(ffi.cdef, [[
+      struct mathpreview_winsize {
+        unsigned short rows, cols, pixel_w, pixel_h;
+      };
+      int ioctl(int fd, unsigned long request, ...);
+    ]])
+    winsize_ffi = ffi
+  end
+  local ok, result = pcall(function()
+    local ws = winsize_ffi.new("struct mathpreview_winsize[1]")
+    if winsize_ffi.C.ioctl(0, 0x5413, ws) ~= 0 then return nil end -- Linux TIOCGWINSZ
+    return M._cell_from_winsize(tonumber(ws[0].rows), tonumber(ws[0].cols),
+      tonumber(ws[0].pixel_w), tonumber(ws[0].pixel_h))
+  end)
+  return ok and result or nil
+end
 
 local warned_cell = false
 
 function M.cell_size()
   if M._cell_override then
+    M._cell_source = "test-override"
     return M._cell_override
   end
   -- public override is checked BEFORE the cache: it must bypass both the
@@ -479,6 +542,7 @@ function M.cell_size()
       w, h = tonumber(w), tonumber(h)
     end
     if w and h and w > 0 and h > 0 then
+      M._cell_source = "override"
       return { clamp_int(w, 10, 1, 512), clamp_int(h, 20, 1, 512) }
     end
     if not warned_cell then
@@ -489,7 +553,13 @@ function M.cell_size()
   if cell_cache then
     return cell_cache
   end
-  cell_cache = M._query_cell() or { 10, 20 }
+  cell_cache = M._native_cell()
+  M._cell_source = "ioctl"
+  if not cell_cache then
+    cell_cache = M._query_cell()
+    M._cell_source = cell_cache and "query" or "fallback"
+  end
+  cell_cache = cell_cache or { 10, 20 }
   return cell_cache
 end
 
@@ -505,7 +575,9 @@ function M._query_cell()
   if not tty and #api.nvim_list_uis() == 0 then
     return nil
   end
-  local f = io.popen(tty and Q_TTY or Q_STDIN, "r")
+  local cmd = tty and query_cmd('</dev/tty', 'printf "\\033[16t" >/dev/tty 2>/dev/null')
+    or ('p=$(tty 2>/dev/null); ' .. query_cmd('< "$p"', 'printf "\\033[16t" >&2'))
+  local f = io.popen(cmd, "r")
   if not f then
     return nil
   end
@@ -900,6 +972,11 @@ local MATH_ENVS = {
   ["Vmatrix"] = 1, ["smallmatrix"] = 1, ["subequations"] = 1, ["cd"] = 1,
   ["tikzpicture"] = 1,
 }
+local INNER_MATH_ENVS = {
+  cases = true, split = true, aligned = true, gathered = true, alignedat = true,
+  array = true, matrix = true, pmatrix = true, bmatrix = true, vmatrix = true,
+  Bmatrix = true, Vmatrix = true, smallmatrix = true, cd = true,
+}
 
 -- \begin{env} ... \end{env} around the cursor (searches upward for the
 -- closest opening whose matching closing is at/after the cursor)
@@ -915,7 +992,7 @@ function M._find_env(lines, lnum, col)
       end
       bs, be, name, pos = s, e, n, e + 1
     end
-    if bs and MATH_ENVS[name] then
+    if bs and MATH_ENVS[name:gsub("%*$", "")] then
       -- find the matching \end{name} from the opening onwards
       local end_line, end_s, end_e = nil, nil, nil
       local ml, mpos = l, be + 1
@@ -1201,8 +1278,16 @@ local function parse_delim(text, sep)
   return rows
 end
 
+-- Escape raw text for a LaTeX *text-mode* context (table cells).  '^' and
+-- '~' have no safe "\char" form in text mode ('\^' is the circumflex ACCENT
+-- and '~' is a non-breaking space), so they map to the dedicated literal
+-- commands; '\' must not become '\\' (a tabular row break), so it becomes
+-- \textbackslash.  Backslash-specials first, then the replacements.
 local function latex_escape(s)
-  return (s:gsub("[\\&%%$#_{}]", "\\%0"))
+  s = s:gsub("[\\&%%$#_{}]", "\\%0")
+  s = s:gsub("%^", "\\textasciicircum{}")
+  s = s:gsub("~", "\\textasciitilde{}")
+  return s
 end
 
 function M._table_document(text, sep)
@@ -1248,14 +1333,17 @@ end
 
 function M._latex_document(code, opts)
   opts = opts or {}
+  local minimal = opts.profile == "minimal"
   local classopts = opts.tikz and "preview,tikz" or "preview,varwidth"
   local pre = {
     "\\documentclass[" .. classopts .. "]{standalone}",
     "\\usepackage{amsmath}",
     "\\usepackage{amssymb}",
-    "\\usepackage{greek}",
-    "\\usepackage{upgreek}",
   }
+  if not minimal then
+    pre[#pre + 1] = "\\usepackage{greek}"
+    pre[#pre + 1] = "\\usepackage{upgreek}"
+  end
   local extra = gvar("preamble", nil)
   if extra then
     for _, l in ipairs(vim.split(extra, "\n")) do
@@ -1264,13 +1352,199 @@ function M._latex_document(code, opts)
       end
     end
   end
-  if opts.tikz and not opts.minimal then
+  if opts.tikz and not minimal then
     pre[#pre + 1] = "\\input{" .. texdir() .. "/tikz.tex}"
   end
   pre[#pre + 1] = "\\begin{document}"
   pre[#pre + 1] = code
   pre[#pre + 1] = "\\end{document}"
   return table.concat(pre, "\n")
+end
+
+-- ---------------------------------------------------------------------------
+-- preamble profiles (measured speed fix)
+-- ---------------------------------------------------------------------------
+-- The full XeLaTeX wrapper (greek.sty chain: unicode-math, logix, mathtools,
+-- physics, fontawesome5, ...) costs ~2.6 s per compile; amsmath+amssymb
+-- under pdfLaTeX compiles the same plain-ASCII documents in ~0.9 s.  But
+-- greek.sty macros and literal Unicode fail hard on the light path, so
+-- 'auto' probes the extracted content against an ALLOWLIST (never a
+-- blacklist of greek-specific macros): any unknown user macro, any
+-- non-standard environment or any non-ASCII byte routes the subject to the
+-- full XeLaTeX wrapper.  User packages (g:mathpreview_preamble) are kept
+-- verbatim and force the full wrapper under 'auto' - never silently
+-- replaced.
+--
+-- g:mathpreview_preamble_mode: 'auto' (default) | 'full' | 'minimal'.
+--   'full'    always the original wrapper, engine xelatex, no fallback.
+--   'minimal' explicitly the light wrapper (pdflatex for pure-ASCII
+--             content, else xelatex); no automatic upgrade - failures show
+--             the error UI (compatibility is the user's explicit choice).
+--   'auto'    light path only for allowlist-probed content, else full; one
+--             full-XeLaTeX retry when a compile failure is plausibly
+--             preamble-fixable (see log_recoverable in the render section).
+local PREAMBLE_MODES = { auto = true, full = true, minimal = true }
+local preamble_mode_warned = false
+
+local function preamble_mode()
+  local v = vim.g.mathpreview_preamble_mode
+  if v == nil then
+    return "auto"
+  end
+  if PREAMBLE_MODES[v] then
+    return v
+  end
+  if not preamble_mode_warned then
+    preamble_mode_warned = true
+    notify(("mathpreview_preamble_mode = %s is not 'auto'/'full'/'minimal'"
+      .. " - using 'auto'"):format(tostring(v)))
+  end
+  return "auto"
+end
+
+-- pure ASCII?  any byte >= 0x80 needs the Unicode-capable XeLaTeX path
+local function ascii_only(s)
+  return (s or ""):find("[\128-\255]") == nil
+end
+
+-- macros available under the light wrapper: LaTeX kernel + amsmath +
+-- amssymb (+ tabular/table helpers used by _table_document).  Conservative
+-- by construction: when in doubt leave a name out - unknown names simply
+-- route to the full wrapper.  Single-character escapes (\, \; \\ \{ ...) are
+-- classic TeX and always safe, so only \word names are listed here.
+local MINIMAL_MACROS = {}
+for _, w in ipairs({
+  -- greek letters (standard LaTeX, not the greek.sty package)
+  "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta",
+  "eta", "theta", "vartheta", "iota", "kappa", "lambda", "mu", "nu", "xi",
+  "pi", "varpi", "rho", "varrho", "sigma", "varsigma", "tau", "upsilon",
+  "phi", "varphi", "chi", "psi", "omega",
+  "Gamma", "Delta", "Theta", "Lambda", "Xi", "Pi", "Sigma", "Upsilon",
+  "Phi", "Psi", "Omega",
+  -- relations / symbols
+  "leq", "le", "geq", "ge", "equiv", "neq", "ne", "sim", "simeq", "approx",
+  "cong", "asymp", "propto", "prec", "preceq", "succ", "succeq", "ll",
+  "gg", "subset", "subseteq", "supset", "supseteq", "subsetneq",
+  "supsetneq", "in", "ni", "notin", "cap", "cup", "uplus", "sqcap",
+  "sqcup", "vee", "wedge", "land", "lor", "setminus", "emptyset",
+  "varnothing", "top", "bot", "models", "vdash", "dashv", "neg", "lnot",
+  "forall", "exists", "nexists", "complement", "surd", "angle", "backslash",
+  "aleph", "beth", "gimel", "dalet", "hbar", "hslash", "ell", "imath",
+  "jmath", "wp", "Re", "Im", "mho", "prime", "backprime", "circ", "bullet",
+  "star", "ast", "oplus", "ominus", "otimes", "oslash", "odot", "dagger",
+  "ddagger", "amalg", "cdots", "dots", "ldots", "vdots", "ddots", "dotsc",
+  "dotsb", "dotsm", "dotsi", "infty", "partial", "nabla", "sum", "prod",
+  "coprod", "int", "iint", "iiint", "oint", "bigcup", "bigcap", "bigvee",
+  "bigwedge", "bigsqcup", "biguplus", "bigotimes", "bigoplus", "bigodot",
+  -- arrows
+  "to", "rightarrow", "leftarrow", "Rightarrow", "Leftarrow",
+  "leftrightarrow", "Leftrightarrow", "mapsto", "longmapsto",
+  "longrightarrow", "longleftarrow", "hookrightarrow", "hookleftarrow",
+  "uparrow", "downarrow", "Uparrow", "Downarrow", "nearrow", "searrow",
+  "swarrow", "nwarrow", "overleftarrow", "overrightarrow",
+  "overleftrightarrow", "underleftarrow", "underrightarrow",
+  "underleftrightarrow", "xleftarrow", "xrightarrow",
+  -- operators / named functions
+  "lim", "limsup", "liminf", "sup", "inf", "max", "min", "det", "dim",
+  "ker", "deg", "exp", "log", "ln", "lg", "sin", "cos", "tan", "cot",
+  "sec", "csc", "sinh", "cosh", "tanh", "coth", "arcsin", "arccos",
+  "arctan", "arg", "gcd", "Pr", "bmod", "pmod",
+  -- delimiters / sizes
+  "left", "right", "middle", "big", "Big", "bigg", "Bigg", "bigl", "bigr",
+  "Bigl", "Bigr", "biggl", "biggr", "Biggl", "Biggr", "langle", "rangle",
+  "lceil", "rceil", "lfloor", "rfloor", "vert", "Vert", "lvert", "lVert",
+  "brace", "brack", "displaystyle", "textstyle", "scriptstyle",
+  "scriptscriptstyle",
+  -- accents / over-unders
+  "hat", "bar", "vec", "dot", "ddot", "tilde", "widehat", "widetilde",
+  "overline", "underline", "overbrace", "underbrace", "overset",
+  "underset", "stackrel", "substack", "atop",
+  -- constructs / fonts / text
+  "frac", "dfrac", "tfrac", "cfrac", "binom", "dbinom", "tbinom", "sqrt",
+  "mathbf", "mathrm", "mathit", "mathsf", "mathtt", "mathcal", "mathbb",
+  "mathfrak", "boldsymbol", "text", "textbf", "textit", "texttt", "textrm",
+  "emph", "underline", "quad", "qquad", "thinspace", "enspace",
+  "ensuremath", "label", "tag", "notag", "nonumber", "ref", "eqref",
+  -- table path (_table_document)
+  "hline", "small", "textbf", "begin", "end", "textasciicircum",
+  "textasciitilde", "textbackslash", "cdot", "times", "div", "pm", "mp",
+  "operatorname",
+}) do
+  MINIMAL_MACROS[w] = true
+end
+
+-- environments the light wrapper supports (starred variants allowed;
+-- tikzpicture is deliberately absent - it always takes the full wrapper)
+local MINIMAL_ENVS = {}
+for _, e in ipairs({
+  "equation", "align", "alignat", "flalign", "gather", "multline",
+  "eqnarray", "displaymath", "math", "cases", "split", "aligned",
+  "alignedat", "gathered", "subequations", "array", "matrix", "pmatrix",
+  "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "smallmatrix", "cd",
+  "tabular",
+}) do
+  MINIMAL_ENVS[e] = true
+end
+
+-- the extracted code is light-wrapper-safe: pure ASCII, only allowlisted
+-- macro names and only allowlisted environments (starred forms allowed)
+local function code_is_minimal_safe(code)
+  if not ascii_only(code) then
+    return false
+  end
+  for name in code:gmatch("\\(%a+)") do
+    if not MINIMAL_MACROS[name] then
+      return false
+    end
+  end
+  for env in code:gmatch("\\begin%s*{([^}]+)}") do
+    if not MINIMAL_ENVS[env:gsub("%*$", "")] then
+      return false
+    end
+  end
+  return true
+end
+
+-- profile for a latex/table subject: { profile, engine [, auto, why] }
+-- auto=true marks a light attempt chosen by 'auto' (eligible for the single
+-- full-wrapper fallback); explicit 'minimal' never falls back.
+function M._latex_profile(subject)
+  local mode = preamble_mode()
+  if mode == "full" then
+    return { profile = "full", engine = "xelatex" }
+  end
+  local kind = subject.kind
+  if mode == "minimal" then
+    local content = subject.code or subject.text or ""
+    return {
+      profile = "minimal",
+      engine = ascii_only(content) and "pdflatex" or "xelatex",
+      why = "explicit minimal",
+    }
+  end
+  if subject.tikz then
+    return { profile = "full", engine = "xelatex",
+      why = "tikz needs the full wrapper (tikz.tex input chain)" }
+  end
+  if (gvar("preamble", nil) or "") ~= "" then
+    return { profile = "full", engine = "xelatex",
+      why = "custom g:mathpreview_preamble is kept verbatim" }
+  end
+  if kind == "table" then
+    if ascii_only(subject.text or "") then
+      return { profile = "minimal", engine = "pdflatex", auto = true }
+    end
+    return { profile = "full", engine = "xelatex",
+      why = "non-ASCII table cells keep full compatibility" }
+  elseif kind == "latex" then
+    if code_is_minimal_safe(subject.code or "") then
+      return { profile = "minimal", engine = "pdflatex", auto = true }
+    end
+    return { profile = "full", engine = "xelatex",
+      why = "content uses macros/environments/Unicode outside the standard allowlist" }
+  end
+  return { profile = "full", engine = "xelatex",
+    why = "subject kind " .. tostring(kind) }
 end
 
 function M._typst_document(code)
@@ -1336,6 +1610,9 @@ function M.subject()
       local code
       if m.env then
         code = "\\begin{" .. m.env .. "}\n" .. inner .. "\n\\end{" .. m.env .. "}"
+        if INNER_MATH_ENVS[m.env:gsub("%*$", "")] then
+          code = "\\[\n" .. code .. "\n\\]"
+        end
       elseif m.disp then
         code = "\\[\n" .. inner .. "\n\\]"
       else
@@ -1355,15 +1632,31 @@ end
 -- async job runner (only the latest request proceeds)
 -- ---------------------------------------------------------------------------
 M._seq = 0
+local active_jobs = {}
 
 local function latest()
   M._seq = M._seq + 1
+  for record in pairs(active_jobs) do
+    if not record.cancelled and record.handle then
+      pcall(record.handle.kill, record.handle, 15)
+      record.cancelled = true
+    end
+  end
   return M._seq
+end
+
+function M._job_count()
+  local count = 0
+  for _ in pairs(active_jobs) do count = count + 1 end
+  return count
 end
 
 local function run(cmd, seq, cb)
   local opts = { text = true, timeout = gvar("timeout", 15) * 1000 }
+  local record = {}
+  active_jobs[record] = true
   local ok, res = pcall(vim.system, cmd, opts, function(r)
+    active_jobs[record] = nil
     -- vim.system callbacks run in a fast event context; the completion
     -- chain needs window/screen APIs → defer to the main loop
     vim.schedule(function()
@@ -1372,13 +1665,51 @@ local function run(cmd, seq, cb)
       end
     end)
   end)
-  if not ok then
+  if ok then
+    record.handle = res
+  else
+    active_jobs[record] = nil
     cb(nil, tostring(res))
   end
 end
 
 local function res_ok(res)
   return res ~= nil and res.code == 0
+end
+
+-- ---------------------------------------------------------------------------
+-- optional stage timing (profiler hook)
+-- ---------------------------------------------------------------------------
+-- When vim.g.mathpreview_profile is truthy, M._stage_timings collects one
+-- monotonic (uv.hrtime, ns) {stage, start_ns, end_ns} entry per pipeline
+-- stage (compile / gs-bbox / gs-png / composite).  Reset per preview/render;
+-- nil (zero cost) otherwise.
+local function profile_on()
+  return vim.g.mathpreview_profile == true or vim.g.mathpreview_profile == 1
+end
+
+local function stage_begin(stage)
+  if not profile_on() then
+    return nil
+  end
+  return { stage = stage, start_ns = uv.hrtime() }
+end
+
+local function stage_end(mark)
+  if mark then
+    mark.end_ns = uv.hrtime()
+    M._stage_timings = M._stage_timings or {}
+    M._stage_timings[#M._stage_timings + 1] = mark
+  end
+end
+
+-- run() with an optional profiling mark around one pipeline stage
+local function run_stage(stage, cmd, seq, cb)
+  local mark = stage_begin(stage)
+  run(cmd, seq, function(res)
+    stage_end(mark)
+    cb(res)
+  end)
 end
 
 -- ---------------------------------------------------------------------------
@@ -1404,11 +1735,208 @@ function M._workdir(seq)
   return dir
 end
 
+-- ---------------------------------------------------------------------------
+-- bounded compile cache (session only)
+-- ---------------------------------------------------------------------------
+-- Measured motivation: re-previewing the same subject (corner<->full mode
+-- changes, zoom re-renders, cursor re-entry) must rerun only ghostscript,
+-- never LaTeX (~0.9-2.6 s).  Session LRU of compiled workdirs keyed by the
+-- COMPILE identity (subject + profile/engine/preamble settings; never zoom,
+-- frame style or placement mode - those only re-render).  Reuse re-validates
+-- the -recorder out.fls INPUT dependencies (mtime sec+nsec + size): editing
+-- greek.sty/tikz.tex in place does NOT change the texdir's directory mtime,
+-- but the file stat changes - directory-stat-only validity would serve a
+-- stale pdf.  No .fls / unparseable / missing dependency -> the entry is
+-- simply not cached (conservative: recompile, never stale reuse).  Failed
+-- compiles never populate the cache.  Nothing outlives nvim (VimLeavePre
+-- deletes the whole tmpdir).
+local compile_order = {} -- LRU order, oldest first: { key, dir, pdf, deps }
+M._compile_cache = compile_order -- exposed read-only for tests/profiler
+
+local function cache_size()
+  return clamp_int(gvar("cache_size", 8), 8, 0, 64)
+end
+
+local function file_signature(path)
+  local s = path and uv.fs_stat(path)
+  return s and table.concat({s.size, s.mtime.sec, s.mtime.nsec or 0}, ":") or "missing"
+end
+
+-- fn.exepath costs ~150 ms per TeX engine on texlive's huge bin
+-- directories, and engine_identity runs several times per preview
+-- (compile_key inside render_key, plus the completion-callback re-check).
+-- Memoize the resolved path per engine name: the $PATH search is the
+-- expensive part.  The file signature stays live (a ~0.1 ms fs_stat) so a
+-- same-path texlive upgrade still re-keys the compile cache, and a vanished
+-- binary re-resolves on the next call.  Residual caveat: a swap that keeps
+-- the old binary present at a different PATH position is seen only after
+-- M._clear_engine_cache() (same-session PATH swaps are not a real workflow).
+local exepath_cache = {} -- engine name -> resolved path ("" when not found)
+
+local function engine_path(engine)
+  local path = exepath_cache[engine]
+  if path == nil or (path ~= "" and not uv.fs_stat(path)) then
+    M._exepath_calls = (M._exepath_calls or 0) + 1
+    path = fn.exepath(engine) or ""
+    exepath_cache[engine] = path
+  end
+  return path
+end
+
+local function engine_identity(engine)
+  local path = engine_path(engine)
+  return engine .. ":" .. path .. ":" .. file_signature(path)
+end
+M._engine_identity = engine_identity -- test hook
+M._clear_engine_cache = function()   -- test/benchmark hook
+  for k in pairs(exepath_cache) do exepath_cache[k] = nil end
+  M._exepath_calls = 0
+end
+
+-- compile identity of a subject.  Deliberately excludes zoom, frame style
+-- and placement mode; includes the setting inputs (profile/engine/preamble/
+-- mode) and the resolved engine executable identity, so a texlive upgrade
+-- or a setting change re-keys the cache.
+local function compile_key(subject)
+  local prof = M._latex_profile(subject)
+  return table.concat({
+    subject.kind,
+    subject.code or subject.path or subject.text or "",
+    subject.sep or "",
+    tostring(subject.tikz),
+    gvar("preamble", nil) or "",
+    prof.profile,
+    prof.engine,
+    engine_identity(prof.engine),
+    prof.auto and engine_identity("xelatex") or "",
+    preamble_mode(),
+    texdir(),
+  }, "\0")
+end
+
+-- INPUT files of a -recorder compile (out.fls), capped for cost; nil when
+-- no dependency information is available (=> do not cache)
+local function fls_deps(dir)
+  local text = readfile(dir .. "/out.fls")
+  if not text then
+    return nil
+  end
+  local deps, seen = {}, {}
+  local cwd = text:match("^PWD ([^\r\n]+)") or dir
+  for line in text:gmatch("[^\r\n]+") do
+    local path = line:match("^INPUT (.+)$")
+    if path then
+      path = path:match('^"(.*)"$') or path
+      if path:sub(1, 1) ~= "/" then path = cwd .. "/" .. path end
+      path = fn.fnamemodify(path, ":p")
+      if not seen[path] then
+        if #deps >= 512 then return nil end -- never cache partial dependency data
+        seen[path] = true
+        deps[#deps + 1] = path
+      end
+    end
+  end
+  if #deps == 0 then
+    return nil
+  end
+  return deps
+end
+
+-- stat snapshot (mtime sec+nsec + size) of every recorded INPUT file;
+-- nil when any file is unreadable (conservative: no cache entry)
+local function dep_stats(paths)
+  local stats = {}
+  for i, p in ipairs(paths) do
+    local st = uv.fs_stat(p)
+    if not st then
+      return nil
+    end
+    stats[i] = { path = p, mtime = st.mtime, size = st.size }
+  end
+  return stats
+end
+
+local function deps_valid(deps)
+  for _, d in ipairs(deps or {}) do
+    local st = uv.fs_stat(d.path)
+    if not st or st.mtime.sec ~= d.mtime.sec or st.mtime.nsec ~= d.mtime.nsec
+        or st.size ~= d.size then
+      return false
+    end
+  end
+  return true
+end
+
+local function cache_store(key, dir, pdf)
+  if cache_size() <= 0 then
+    return
+  end
+  local paths = fls_deps(dir)
+  local stats = paths and dep_stats(paths)
+  if not stats then
+    return -- no/blank out.fls or unreadable dependency: never cache
+  end
+  for i = #compile_order, 1, -1 do
+    local e = compile_order[i]
+    if e.key == key then
+      table.remove(compile_order, i)
+    end
+  end
+  compile_order[#compile_order + 1] =
+    { key = key, dir = dir, pdf = pdf, deps = stats }
+  -- Evict entries, but retain a currently displayed PDF on disk until the
+  -- new state replaces it. Never evict the just-compiled PDF before gs reads it.
+  while #compile_order > cache_size() do
+    local old = table.remove(compile_order, 1)
+    if not (M.state and M.state.dir == old.dir) and old.dir ~= dir then
+      pcall(fn.delete, old.dir, "rf")
+    end
+  end
+end
+
+-- cached pdf for a compile key, only when still fully valid
+local function cache_lookup(key)
+  if cache_size() <= 0 then
+    return nil
+  end
+  for i = #compile_order, 1, -1 do
+    local e = compile_order[i]
+    if e.key == key then
+      local valid = fn.filereadable(e.pdf) == 1 and deps_valid(e.deps)
+      -- dependency re-validation: any mtime(nsec)/size change or a missing
+      -- recorded INPUT file makes the entry stale (recompile)
+      if not valid then
+        table.remove(compile_order, i)
+        if not (M.state and M.state.dir == e.dir) then pcall(fn.delete, e.dir, "rf") end
+        return nil
+      end
+      table.remove(compile_order, i) -- MRU refresh
+      compile_order[#compile_order + 1] = e
+      return e
+    end
+  end
+  return nil
+end
+
+-- explicit recompile hook (tests/benchmarks/profilers): drops every cached
+-- compile except the live state's (its pdf backs the current placement)
+function M._clear_compile_cache()
+  for _, e in ipairs(compile_order) do
+    if not (M.state and M.state.dir == e.dir) then
+      pcall(fn.delete, e.dir, "rf")
+    end
+  end
+  for i = #compile_order, 1, -1 do table.remove(compile_order, i) end
+end
+
 -- drop workdirs of finished/superseded renders, but never the one holding
 -- the cached pdf of the live state (zoom re-renders re-read that pdf)
 function M._clean_workdirs(keep)
   local root = tmpdir()
-  local keepname = keep and keep:match("[^/]+$") or nil
+  local retained = {}
+  if keep then retained[keep] = true end
+  if M.state and M.state.dir then retained[M.state.dir] = true end
+  for _, entry in ipairs(compile_order) do retained[entry.dir] = true end
   local scandir = uv.fs_scandir(root)
   if not scandir then
     return
@@ -1418,10 +1946,38 @@ function M._clean_workdirs(keep)
     if not name then
       break
     end
-    if name:match("^r%d+$") and name ~= keepname then
+    if name:match("^r%d+$") and not retained[root .. "/" .. name] then
       pcall(fn.delete, root .. "/" .. name, "rf")
     end
   end
+end
+
+-- Render identity includes display settings and current dependency versions;
+-- the PDF compile key deliberately does not include display-only settings.
+local function render_key(subject)
+  local parts = {
+    subject.kind, subject.code or subject.path or subject.text or "",
+    subject.sep or "", tostring(cur_zoom()), tostring(bg_alpha()),
+    tostring(raster_scale()), tostring(margin_cells()),
+    tostring(select(1, frame_style())), tostring(select(2, frame_style())),
+    tostring(gvar("border_radius", 8)), frame_color(),
+  }
+  if subject.kind == "latex" or subject.kind == "table" then
+    local key = compile_key(subject)
+    parts[#parts + 1] = key
+    local deps = M.state and M.state.compile_identity == key and M.state.deps
+    if not deps then
+      for _, entry in ipairs(compile_order) do
+        if entry.key == key then deps = entry.deps; break end
+      end
+    end
+    for _, dep in ipairs(deps or {}) do
+      parts[#parts + 1] = dep.path .. ":" .. file_signature(dep.path)
+    end
+  elseif subject.path then
+    parts[#parts + 1] = file_signature(subject.path)
+  end
+  return fn.sha256(table.concat(parts, "\0"))
 end
 
 -- ---------------------------------------------------------------------------
@@ -1448,7 +2004,7 @@ local function pdf_to_png(pdf, mode, seq, cb)
     local scale = math.min(1, aw / w, ah / h)
     local dw, dh = math.max(1, math.floor(w * scale)), math.max(1, math.floor(h * scale))
     local content = { "(", png, "-resize", ("%dx%d!"):format(dw, dh), ")" }
-    run(M._decorate_argv(content, dw, dh, framed), seq, function(res)
+    run_stage("composite", M._decorate_argv(content, dw, dh, framed), seq, function(res)
       local d, W, H
       if res_ok(res) then
         d, W, H = read_decorated(framed)
@@ -1469,7 +2025,7 @@ local function pdf_to_png(pdf, mode, seq, cb)
 
   local function to_png(density, refit)
     density = math.min(math.max(density, 36), 2400)
-    run({
+    run_stage("gs-png", {
       "gs", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sDEVICE=pngalpha",
       "-r" .. string.format("%.2f", density),
       "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4",
@@ -1503,7 +2059,7 @@ local function pdf_to_png(pdf, mode, seq, cb)
 
   local ppp = px_per_pt()
   if mode == "full" then
-    run({ "gs", "-dBATCH", "-dNOPAUSE", "-sDEVICE=bbox", pdf }, seq, function(res)
+    run_stage("gs-bbox", { "gs", "-dBATCH", "-dNOPAUSE", "-sDEVICE=bbox", pdf }, seq, function(res)
       local out = res and ((res.stdout or "") .. (res.stderr or "")) or ""
       local x0, y0, x1, y1 = out:match("HiResBoundingBox:%s*(%-?[%.%d]+)%s+(%-?[%.%d]+)%s+(%-?[%.%d]+)%s+(%-?[%.%d]+)")
       local density
@@ -1529,84 +2085,93 @@ end
 local function render_vector(subject, mode, seq, cb)
   local dir = M._workdir(seq)
   local pdf = dir .. "/out.pdf"
-
   if subject.kind == "pdffile" then
-    -- the pdf file itself under the cursor: render it directly (and cache
-    -- its path for zoom re-renders)
     local src = subject.path
     pdf_to_png(src, mode, seq, function(data, w, h)
       cb(data, w, h, { pdf = src })
     end)
     return
   end
-  os.remove(pdf)
-  os.remove(dir .. "/out.png")
-  local src, cmd
-  if subject.kind == "latex" then
-    local doc = M._latex_document(subject.code,
-      { tikz = subject.tikz, minimal = subject.minimal })
-    local tex = dir .. "/out.tex"
-    local f = io.open(tex, "w")
-    f:write(doc)
-    f:close()
-    cmd = {
-      "env", "TEXINPUTS=" .. texdir() .. ":",
-      "xelatex", "-interaction=nonstopmode", "-halt-on-error",
-      "-output-directory=" .. dir, tex,
-    }
-  elseif subject.kind == "typst" then
+  if subject.kind == "typst" then
     local typ = dir .. "/out.typ"
     local f = io.open(typ, "w")
+    if not f then cb(nil, "cannot write Typst preview source"); return end
     f:write(M._typst_document(subject.code))
     f:close()
-    cmd = { "typst", "compile", "--format", "pdf", typ, pdf }
-  elseif subject.kind == "table" then
-    local doc = M._table_document(subject.text, subject.sep)
-    if not doc then
-      cb(nil, "empty table")
-      return
-    end
-    local tex = dir .. "/out.tex"
-    local f = io.open(tex, "w")
-    f:write(doc)
-    f:close()
-    cmd = {
-      "env", "TEXINPUTS=" .. texdir() .. ":",
-      "xelatex", "-interaction=nonstopmode", "-halt-on-error",
-      "-output-directory=" .. dir, tex,
-    }
-  else
+    os.remove(pdf)
+    run_stage("compile", { "typst", "compile", "--format", "pdf", typ, pdf }, seq, function(res)
+      if not res_ok(res) or fn.filereadable(pdf) ~= 1 then
+        cb(nil, "Typst compile failed"); return
+      end
+      pdf_to_png(pdf, mode, seq, function(data, w, h)
+        cb(data, w, h, { pdf = pdf, dir = dir })
+      end)
+    end)
+    return
+  end
+  if subject.kind ~= "latex" and subject.kind ~= "table" then
     cb(nil, "unknown subject kind " .. tostring(subject.kind))
     return
   end
-
-  run(cmd, seq, function(res)
-    local have = fn.filereadable(pdf) == 1
-    if res_ok(res) and have then
-      pdf_to_png(pdf, mode, seq, function(data, w, h)
-        cb(data, w, h, { pdf = pdf, dir = dir })
-      end)
-      return
+  local key = compile_key(subject)
+  local cached = cache_lookup(key)
+  if cached then
+    pdf_to_png(cached.pdf, mode, seq, function(data, w, h)
+      cb(data, w, h, { pdf = cached.pdf, dir = cached.dir })
+    end)
+    return
+  end
+  local function recoverable(log)
+    for _, signature in ipairs({
+      "Missing $ inserted", "Misplaced alignment tab", "Extra alignment tab",
+      "Runaway argument", "Paragraph ended before", "Missing } inserted",
+      "Missing { inserted", "Double subscript", "Double superscript",
+    }) do
+      if log:find(signature, 1, true) then return false end
     end
-    -- xelatex may still produce a usable pdf despite a non-zero exit
-    if have and subject.kind ~= "typst" then
-      pdf_to_png(pdf, mode, seq, function(data, w, h)
-        cb(data, w, h, { pdf = pdf, dir = dir })
-      end)
-      return
+    return true -- unknown failures get one compatibility attempt, not a loop
+  end
+  local function attempt(profile, may_retry)
+    for _, name in ipairs({ "out.pdf", "out.png", "out.log", "out.fls", "out.aux" }) do
+      os.remove(dir .. "/" .. name)
     end
-    -- one retry with a minimal preamble (greek/tikz extras can fail)
-    if not subject.minimal and subject.kind == "latex" then
-      subject.minimal = true
-      render_vector(subject, mode, seq, cb)
-      return
+    local doc
+    if subject.kind == "table" then
+      doc = M._table_document(subject.text, subject.sep)
+    else
+      doc = M._latex_document(subject.code, {tikz = subject.tikz, profile = profile.profile})
     end
-    local why = res and ("exit code " .. tostring(res.code)) or "spawn failed"
-    if res and res.code == 124 then
-      why = "timed out"
-    end
-    cb(nil, "compile failed (" .. why .. "), log: " .. dir .. "/out.log")
-  end)
+    if not doc then cb(nil, "empty table"); return end
+    local tex = dir .. "/out.tex"
+    local f = io.open(tex, "w")
+    if not f then cb(nil, "cannot write LaTeX preview source"); return end
+    f:write(doc)
+    f:close()
+    local cmd = {
+      "env", "TEXINPUTS=" .. texdir() .. ":", profile.engine,
+      "-interaction=nonstopmode", "-halt-on-error", "-recorder",
+      "-output-directory=" .. dir, tex,
+    }
+    run_stage("compile", cmd, seq, function(res)
+      if res_ok(res) and fn.filereadable(pdf) == 1 then
+        cache_store(key, dir, pdf)
+        pdf_to_png(pdf, mode, seq, function(data, w, h)
+          cb(data, w, h, { pdf = pdf, dir = dir })
+        end)
+        return
+      end
+      if may_retry and (not res or res.code ~= 124)
+          and recoverable(readfile(dir .. "/out.log") or "") then
+        attempt({ profile = "full", engine = "xelatex" }, false)
+        return
+      end
+      local why = res and ("exit code " .. tostring(res.code)) or "spawn failed"
+      if res and res.code == 124 then why = "timed out" end
+      cb(nil, "compile failed (" .. why .. "), log: " .. dir .. "/out.log")
+    end)
+  end
+  local profile = M._latex_profile(subject)
+  attempt(profile, profile.auto == true)
 end
 
 -- raster / svg: dimensions → display size (raster_scale × zoom, clamped to
@@ -1789,10 +2354,24 @@ local function icon_def(id, args)
   return { id = id, png = data, w = w, h = h, shown = false }
 end
 
+local icon_style
 function M._gen_icons()
-  if icons then
+  local padding, border = frame_style()
+  local style = table.concat({padding, border, frame_radius(512, 512),
+    frame_color(), bg_alpha()}, ":")
+  if icons and icon_style == style then
     return
   end
+  if icons then
+    for _, icon in pairs(icons) do
+      if M._owned[icon.id] then
+        M._emit(delete_image_seq(icon.id))
+        M._owned[icon.id] = nil
+        if M._placed and M._placed.id == icon.id then M._placed = nil end
+      end
+    end
+  end
+  icon_style = style
   icons = {
     hour = icon_def(id_base() + 1, ICON_HOURGLASS),
     bug = icon_def(id_base() + 2, ICON_BUG),
@@ -1823,10 +2402,7 @@ M._corner = 0 -- session-global corner index: 0 UR, 1 LR, 2 LL, 3 UL
 
 -- dedupe key for the state after a re-render (subject + current zoom)
 local function state_key(st)
-  local s = st.subject
-  return st.kind .. "\0"
-    .. (s and (s.code or s.path or s.text or "") or "")
-    .. "\0" .. cur_zoom()
+  return render_key(st.subject)
 end
 
 -- where a framed canvas of dw×dh px goes for the given mode.  Full mode is
@@ -1881,7 +2457,8 @@ local function show_icon(icon, mode, seq, opts)
     icon.shown = true
     png = icon.png
   end
-  transition(icon.id, png, x, y, nil, nil, "icon", nil)
+  transition(icon.id, png, x, y, nil, nil, icon.kind or "icon", nil)
+  sweep_orphans()
 end
 
 -- first meaningful LaTeX error from out.log: the "! ..." line plus the
@@ -1967,7 +2544,7 @@ local function error_hint_image(err_lines, dir, seq, cb)
     end
     -- regenerated per failure under a fresh id: always retransmitted (the
     -- previous hint's data is freed by the orphan sweep once unplaced)
-    cb({ id = next_real_id(), png = d, w = W, h = H, shown = true })
+    cb({ id = next_real_id(), png = d, w = W, h = H, shown = true, kind = "real" })
   end)
 end
 
@@ -2044,7 +2621,7 @@ local function arm_idle()
       return -- cancelled meanwhile
     end
     M._idle = false
-    M._seq = M._seq + 1 -- invalidate any in-flight render
+    latest() -- invalidate and stop any in-flight render
     M._pending = nil
     M.state = nil
     teardown_owned()
@@ -2058,18 +2635,19 @@ local function leave_subject()
     return
   end
   M._idle = true
-  M._seq = M._seq + 1 -- an in-flight render belongs to the left subject
+  latest() -- an in-flight render belongs to the left subject
   M._pending = nil
   M._gen_icons()
-  show_icon(icons.sigma, "corner", M._seq)
+  show_icon(icons.sigma, (M.state and M.state.mode) or "corner", M._seq)
   arm_idle()
 end
 
 -- render completion: replace whatever is on screen with the new content
--- image.  The superseded content image's data is freed in the same atomic
+-- image. The superseded content image's data is freed in the same ordered
 -- write (free_id); icon data stays cached.
 local function emit_image(png, id, x, y, cols, rows, free_id)
   transition(id, png, x, y, cols, rows, "real", free_id)
+  sweep_orphans()
 end
 
 -- preview the subject under the cursor
@@ -2088,12 +2666,15 @@ function M.preview(opts)
   end
   -- a preview is about to happen: Σ teardown cancelled, image returns
   cancel_idle()
-  local key = subject.kind .. "\0" .. (subject.code or subject.path or subject.text or "")
-    .. "\0" .. cur_zoom()
+  local key = render_key(subject)
+  local window = { M._window_px() }
   -- same subject + same mode: don't recompile, just move the placement
   if not opts.force and M.state and M.state.key == key and M.state.mode == mode
-      and (mode == "corner" or vim.deep_equal(M.state.win, { M._window_px() })) then
+      and M.state.win[3] == window[3] and M.state.win[4] == window[4] then
+    if M._pending then latest(); M._pending = nil end
+    M.state.win = window
     place_state()
+    M._clean_workdirs(M.state.dir)
     return
   end
   -- a compile for this exact subject/mode is already in flight: never spawn
@@ -2103,6 +2684,7 @@ function M.preview(opts)
     return
   end
   local seq = latest()
+  M._stage_timings = profile_on() and {} or nil
   M._pending = { key = key, mode = mode, seq = seq }
   -- instant placeholder at the position the real image will take
   M._gen_icons()
@@ -2130,12 +2712,19 @@ function M.preview(opts)
       rows = info and info.rows or nil,
       nw = (info and info.nw) or w,
       nh = (info and info.nh) or h,
-      mode = mode, key = key, win = { M._window_px() },
+      mode = mode, win = { M._window_px() },
       pdf = info and info.pdf or nil,
       dir = info and info.dir or nil,
       subject = subject, kind = subject.kind,
+      compile_identity = (subject.kind == "latex" or subject.kind == "table")
+        and compile_key(subject) or nil,
     }
+    if info and info.dir then
+      local paths = fls_deps(info.dir)
+      st.deps = paths and dep_stats(paths) or nil
+    end
     M.state = st
+    st.key = render_key(subject)
     local x, y = placement_pos(mode, st.dw, st.dh)
     emit_image(png, st.id, x, y, st.cols, st.rows, prev_id)
     M._clean_workdirs(st.dir)
@@ -2154,15 +2743,21 @@ function M.rerender()
   if not st then
     return
   end
+  cancel_idle()
+  if st.compile_identity and (st.compile_identity ~= compile_key(st.subject)
+      or (st.deps and not deps_valid(st.deps))) then
+    M.preview({force = true, silent = true, mode = st.mode})
+    return
+  end
   local seq = latest()
-  -- keep the dedupe key in sync with the new zoom so the next auto preview
-  -- does not mistake the re-rendered image for a changed subject
-  st.key = state_key(st)
+  M._stage_timings = profile_on() and {} or nil
+  M._pending = { key = state_key(st), mode = st.mode, seq = seq }
   if st.kind == "raster" or st.kind == "svg" then
     render_raster(st.subject, st.mode, seq, function(png, w, h, info)
       if seq ~= M._seq then
         return
       end
+      M._pending = nil
       if not png then
         on_render_failure(w, { silent = true }, seq, st.mode)
         return
@@ -2175,6 +2770,7 @@ function M.rerender()
       st.nw = (info and info.nw) or w
       st.nh = (info and info.nh) or h
       st.cols, st.rows = nil, nil
+      st.key, st.win = state_key(st), { M._window_px() }
       local x, y = placement_pos(st.mode, st.dw, st.dh)
       emit_image(png, st.id, x, y, nil, nil, prev_id)
       -- raster workdirs hold nothing worth caching
@@ -2184,12 +2780,15 @@ function M.rerender()
     return
   end
   if not st.pdf or fn.filereadable(st.pdf) ~= 1 then
+    M._pending = nil
+    M.preview({force = true, silent = true, mode = st.mode})
     return
   end
   pdf_to_png(st.pdf, st.mode, seq, function(png, w, h)
     if seq ~= M._seq then
       return
     end
+    M._pending = nil
     if not png then
       on_render_failure(w, { silent = true }, seq, st.mode)
       return
@@ -2199,6 +2798,7 @@ function M.rerender()
     st.w, st.h = w, h
     st.dw, st.dh = w, h
     st.cols, st.rows = nil, nil
+    st.key, st.win = state_key(st), { M._window_px() }
     local x, y = placement_pos(st.mode, st.dw, st.dh)
     emit_image(png, st.id, x, y, nil, nil, prev_id)
     -- keep the workdir holding the cached pdf, drop the re-render's own
@@ -2229,7 +2829,7 @@ function M.clear()
   cancel_idle()
   -- invalidate in-flight renders and re-renders: their callbacks must not
   -- resurrect anything after the clear
-  M._seq = M._seq + 1
+  latest()
   M.state = nil
   M._pending = nil
   teardown_owned()
@@ -2265,8 +2865,7 @@ end
 
 -- cheap dedupe key for the auto path (kind + subject + zoom)
 local function auto_key(subject)
-  return subject.kind .. "\0" .. (subject.code or subject.path or subject.text or "")
-    .. "\0" .. cur_zoom()
+  return render_key(subject)
 end
 
 local function auto()
@@ -2274,6 +2873,7 @@ local function auto()
     return
   end
   if vim.bo.buftype ~= "" or not ft_allowed() then
+    leave_subject()
     return
   end
   local subject = M.subject()
@@ -2283,7 +2883,7 @@ local function auto()
   end
   -- same subject in the same window: zero work at all (the image is already
   -- showing; re-entering it after the Σ swap is handled by M.preview below)
-  if not M._idle and M.state and M.state.key == auto_key(subject)
+  if not M._idle and not M._pending and M.state and M.state.key == auto_key(subject)
       and vim.deep_equal(M.state.win, { M._window_px() }) then
     return
   end

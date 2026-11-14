@@ -504,6 +504,9 @@ local function reset_world()
   vim.system = sys_mock
   vim.fn.system = fn_system_mock
   vim.g.mathpreview_idle_timeout = 0 -- Sigma stays; no teardown timer
+  -- Lifecycle assertions use the full wrapper; engine selection is exercised
+  -- by mathpreview_speed.lua and the real compiler/pty suites.
+  vim.g.mathpreview_preamble_mode = "full"
 end
 
 local function setup_buffer(lines, ft)

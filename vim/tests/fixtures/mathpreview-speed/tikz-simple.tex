@@ -1,0 +1,8 @@
+% speed fixture: tikzpicture environment.
+% MUST always use the full XeLaTeX wrapper incl. \input{<texdir>/tikz.tex}
+% (circuitikz/pgfplots chain); the fast path never handles TikZ.
+Outside text.
+\begin{tikzpicture}
+  \draw[->] (0,0) -- (2,0) node[right] {$x$};
+\end{tikzpicture}
+After.

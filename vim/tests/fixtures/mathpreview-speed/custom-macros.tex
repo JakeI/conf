@@ -1,0 +1,8 @@
+% speed fixture: custom macros from ~/conf/tex/greek.sty (\hmat, \sgnesqrt).
+% Unknown user macros MUST route to the full XeLaTeX wrapper (greek.sty
+% chain) under auto - never a fragile greek-macro blacklist, and never a
+% silent package replacement.  A minimal amsmath preamble fails here with
+% "Undefined control sequence".
+Outside text.
+$$ x \hmat{y} + \sgnesqrt{z} $$
+After.

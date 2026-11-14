@@ -1,0 +1,7 @@
+% speed fixture: plain ASCII display math.
+% Under g:mathpreview_preamble_mode=auto this is the canonical fast-path
+% subject: pure ASCII + only standard macros -> pdflatex + amsmath/amssymb
+% (measured ~0.85 s vs ~2.6 s for the full xelatex wrapper).
+Outside text.
+$$ E = mc^2 $$
+After.
