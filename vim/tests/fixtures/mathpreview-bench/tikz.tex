@@ -1,0 +1,9 @@
+% bench fixture: tikzpicture — triggers the module's full tikz preamble
+% (\input{~/conf/tex/tikz.tex} → circuitikz, pgfplots, pgf-pie, bondgraphs)
+Outside text.
+\begin{tikzpicture}
+  \draw[->] (0,0) -- (2,0) node[right] {$x$};
+  \draw[->] (0,0) -- (0,2) node[above] {$y$};
+  \draw[thick] (0,0) .. controls (1,1) .. (2,1);
+\end{tikzpicture}
+After.

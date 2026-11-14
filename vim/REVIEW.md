@@ -706,3 +706,72 @@ mocked compilers, including a winbar origin check against the first rendered
 buffer character; thirteen protocol/lifecycle scenarios; and seven real
 ImageMagick pixel checks for exact inset, body opacity, border opacity,
 unaltered content and transparent rounded corners.
+
+## MathPreview: measured compile speed and native cell size (2026-11-14)
+
+Profiling the real pipeline showed the wall time of an uncached preview was
+2.2 s above the sum of its compiler commands. The culprit was
+`fn.exepath()`: ~150 ms per TeX engine call on this texlive 2025 install,
+evaluated up to four-plus times per preview (compile key, render key, and the
+completion-callback recheck). Engine executables are now resolved once per
+session; the cheap `fs_stat` file signature stays live, so a same-path
+texlive upgrade still re-keys the compile cache, and a vanished binary
+re-resolves. `M._clear_engine_cache()` forces re-resolution.
+
+The render pipeline itself is lighter: `g:mathpreview_preamble_mode` (default
+`auto`) selects a minimal standalone pdfLaTeX preamble for known-safe ASCII
+subjects (allowlist-based; unknown macros, Unicode, TikZ and personal
+preamble always route to full XeLaTeX), retrying once with full XeLaTeX only
+for recoverable log signatures. Compiled PDFs are cached per subject
+(`mathpreview_cache_size`, default 8, 0 disables) and re-validated against
+the `-recorder` out.fls dependency stats, so editing `greek.sty` in place
+invalidates while unrelated texdir changes do not.
+
+Cell size is now read natively via a `TIOCGWINSZ` ioctl on fd 0 (the
+reliable path for the detached AppImage nvim TUI, which deterministically
+consumes `CSI 16t` responses). The child query remains a bounded fallback
+(`mathpreview_query_timeout`, default 0.1 s, two attempts), and the public
+`mathpreview_cell` override precedes both.
+
+Serial benchmark (warm n=10 uncached renders + n=10 cached zoom rerenders
+per fixture, first sample excluded, real compilers, `tests/results/final-*`):
+
+| fixture | baseline | candidate full | candidate auto |
+|---|---:|---:|---:|
+| simple | 2646 | 2539 | **1097** |
+| table-safe | 1809 | 1546 | **1022** |
+| aligned | 2931 | 2535 | **1081** |
+| greek-unicode | 2675 | 2517 | 2557 |
+| tikz | 3806 | 3096 | 3413 |
+| typst | 458 | 395 | 449 |
+
+(auto routes greek-unicode/tikz to full XeLaTeX by design.) Cached zoom
+rerenders no longer compile and now cost 140–200 ms including the composite.
+The framed card costs ~25–35 ms more per render than the old plain background
+composite (`convert` stage 49–91 ms vs 22–57 ms) — the visual trade-off is
+documented, not hidden. Command stages now account for the wall time within
+~10 ms; residual gap eliminated.
+
+Evaluated and rejected: generating the three icons in one ImageMagick
+process. IM6's multi-output argument parsing is unreliable with mixed
+`-write`/`+write` (rc=0 but missing files in testing), the win is ~90 ms once
+per session or style change (icons are style-memoized), and warm renders
+never pay it.
+
+Zellij 0.46 integration notes (measured with pty probes): it probes the outer
+terminal with `_Ga=q` capability queries (a real kitty answers `OK` even for
+a nonexistent image id — the decoder now follows the spec), then re-emits
+application PNGs as its own `f=32,o=z` zlib raw-pixel stream with renumbered
+ids in its internal 2000000000 range, translating deletes back. It re-bases
+placements onto its own tracked pane cursor, which measured one cell off
+diagonally from the real cursor; the module cannot compensate, the plain
+real-pty suite pins the exact position, and the Zellij scenario requires
+delivery within one cell with the offset printed. The fake terminal decoder
+gained the corresponding f=24/f=32 `t=d` (+ `o=z`) receipt path.
+
+Verification: 47 speed scenarios (engine selection, fallback classification,
+fls cache validity, bounded eviction, engine-identity memoization red-proved
+against the frozen baseline), 13 protocol, 15 layout, 7 real pixel checks,
+8 offline suites via `tests/run.py`, real-pty suites (sim 10, real 8, real
+through Zellij 9) and serial benchmarks with per-run compiler-count
+assertions (`bench_mathpreview.py --pipeline-only`).
