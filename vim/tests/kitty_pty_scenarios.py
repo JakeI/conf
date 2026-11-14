@@ -444,6 +444,13 @@ class RealLatex(PtyScenario):
 
     REAL_TIMEOUT = 120   # compile milestones need headroom
 
+    def init(self, h, line=5, **kw):
+        res = super().init(h, line=line, **kw)
+        # these scenarios own the REAL tex pipeline; the web renderer
+        # (g:mathpreview_engine, default auto) has its own scenario below
+        h.step("gvar", {"name": "engine", "value": "tex"})
+        return res
+
     def _wait_content(self, h, timeout, desc):
         self.wait_snap(h, timeout, desc + " (state)",
                        lambda s: s["pending"] is None and s["state"])
@@ -607,6 +614,38 @@ class RealLatex(PtyScenario):
         self.assertIsNone(s["pending"])
         self.assertFalse(s["owned"], {})
         self.assertEqual(h.term.placements_list(), [])
+        self.assert_clean_decoder(h)
+
+    def test_web_engine_renders_mathjax_svg(self):
+        """g:mathpreview_engine = 'web': real node+MathJax → svg → rsvg-convert.
+
+        The full real web pipeline: a plain $ math subject must render through
+        node (MathJax with physics), be rasterized by rsvg-convert, get the
+        card composite, and land at the correct corner — with NO tex compile
+        anywhere (no pdflatex/xelatex spawn, no out.pdf in the state).
+        """
+        h = self.harness()
+        self.init(h, line=5)
+        h.step("gvar", {"name": "engine", "value": "web"})
+        h.step("preview", {"line": 5, "mode": "corner"})
+        p, st = self._wait_content(h, self.REAL_TIMEOUT, "web render")
+        self.assertEqual(st["kind"], "latex")
+        self.assertTrue(st.get("web"), "state marks the web pipeline")
+        self.assertTrue(st.get("svg"), "state records the rendered svg")
+        self.assertIsNone(st.get("pdf"), "web path never compiles a pdf")
+        x, y = corner_pos(0, st["dw"], st["dh"], WIN_PX)
+        self.assertEqual((p.px_x, p.px_y), (x, y))
+        self.assertTrue(in_window((p.px_x, p.px_y), st["dw"], st["dh"], WIN_PX))
+        self.assertEqual(h.term.max_visible, 1)
+        self.assert_clean_decoder(h)
+        # zoom re-render: only rsvg + composite on the cached svg
+        h.step("zoom", {"z": 3})
+        h.step("zoomrerender")
+        self.wait_snap(h, 20, "zoom re-render replaced the placement",
+                       lambda s: s["pending"] is None and s["state"]
+                       and s["state"]["id"] != st["id"])
+        self.wait_quiet(h, 0.4)
+        self.assertEqual(h.term.max_visible, 1)
         self.assert_clean_decoder(h)
 
 

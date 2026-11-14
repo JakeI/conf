@@ -1,0 +1,9 @@
+{
+  "name": "mathpreview-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MathJax-based fast rendering path for mathpreview (rendered to SVG, rasterized by rsvg-convert)",
+  "dependencies": {
+    "mathjax-full": "^3.2.2"
+  }
+}

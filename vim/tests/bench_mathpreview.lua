@@ -297,6 +297,11 @@ local ok, err = pcall(function()
         stage = vim.tbl_contains(cmd, "-sDEVICE=bbox") and "gs-bbox" or "gs-png"
       elseif engine == "convert" then
         stage = "composite"
+      elseif engine == "node" or (type(cmd[2]) == "string"
+          and cmd[2]:find("mathweb%.js$")) then
+        stage = "web-render"
+      elseif engine == "rsvg-convert" then
+        stage = "rsvg"
       end
       local mark = { argv = vim.deepcopy(cmd), stage = stage, engine = engine,
         t_start = uv.hrtime() }
@@ -311,6 +316,14 @@ local ok, err = pcall(function()
     local function compiler_count()
       local n = 0
       for _, c in ipairs(commands) do if c.stage == "compile" then n = n + 1 end end
+      return n
+    end
+    -- the web renderer's "compiler": node (mathweb.js).  g:mathpreview_engine
+    -- decides which of the two pipelines a fixture exercises; the assertions
+    -- below accept either (tex compile or web node render).
+    local function web_count()
+      local n = 0
+      for _, c in ipairs(commands) do if c.stage == "web-render" then n = n + 1 end end
       return n
     end
     local function log_error()
@@ -371,10 +384,12 @@ local ok, err = pcall(function()
           emit_calls = emit_calls,
           emit_done_ms = last_ns and (last_ns - t0) / 1e6 or nil,
           commands = commands, compiler_count = compiler_count(),
+          web_count = web_count(),
           zoom = M._cur_zoom(), first = run == 1, cache_size = 0,
           t0 = t0, t1 = t1,
         }
-        assert(r.compiler_count >= 1, "uncached preview did not invoke a compiler: " .. name)
+        assert(r.compiler_count >= 1 or r.web_count >= 1,
+          "uncached preview did not invoke a compiler: " .. name)
         assert(r.zoom == 2, "uncached zoom drifted")
         last_ok = r.ok
         if r.ok then
@@ -392,8 +407,26 @@ local ok, err = pcall(function()
       end
       res[name] = runs
 
-      -- rerender on the cached pdf (zoom path: gs + composite, no LaTeX)
-      if last_ok and vim.tbl_contains(spec.tests, "rerender") and M.state and M.state.pdf then
+      -- rerender on the cached pdf (zoom path: gs + composite, no LaTeX); a
+      -- web state has no pdf but its cached svg re-rasterizes the same way
+      if last_ok and vim.tbl_contains(spec.tests, "rerender")
+          and M.state and (M.state.pdf or M.state.svg) then
+        if M.state.svg then
+          -- the uncached loop above ran with cache_size = 0 (web cache
+          -- disabled, node re-rendered every time); populate the web cache
+          -- with ONE enabled-cache render so the rerender loop can measure
+          -- the real "cached svg" path (node outside the measured runs)
+          vim.g.mathpreview_cache_size = 8
+          M.clear()
+          M._clean_workdirs(nil)
+          M._emit = function() end
+          M.preview({ silent = true })
+          vim.wait(45000, function()
+            return M.state ~= nil or bug_shown()
+          end, 10)
+          commands = {}
+          assert(M.state ~= nil and M.state.svg, "web cache warm-up render failed")
+        end
         local rr = {}
         for run = 1, spec.iters.rerender do
           local prev_id = M.state.id
@@ -422,12 +455,14 @@ local ok, err = pcall(function()
             emit_bytes = emit_bytes,
             emit_done_ms = last_ns and (last_ns - t0) / 1e6 or nil,
             commands = commands, compiler_count = compiler_count(),
+            web_count = web_count(),
             zoom = M._cur_zoom(), first = run == 1,
             t0 = t0, t1 = t1,
             width = M.state and (M.state.dw or M.state.w),
             height = M.state and (M.state.dh or M.state.h),
           }
           assert(rr[run].compiler_count == 0, "cached rerender invoked a compiler: " .. name)
+          assert(rr[run].web_count == 0, "cached rerender re-ran node: " .. name)
         end
         res[name .. "#rerender"] = rr
       end

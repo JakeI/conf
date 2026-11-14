@@ -1,11 +1,16 @@
 -- mathpreview_speed.lua -- regression suite for the measured LaTeX speed fix
 -- of lua/mathpreview.lua: g:mathpreview_preamble_mode selection, engine
 -- choice (pdflatex fast path vs full XeLaTeX compatibility), failure-aware
--- fallback, bounded session PDF reuse, and per-session engine-identity
--- memoization (fn.exepath is slow on large texlive bin dirs).
+-- fallback, bounded session PDF reuse, per-session engine-identity
+-- memoization (fn.exepath is slow on large texlive bin dirs), the web
+-- rendering path (node + MathJax → SVG → rsvg-convert with the
+-- g:mathpreview_engine switch and its auto fallback), and the unconditional
+-- forward CUP in _place_seq (hourglass misplacement fix).
 --
 -- Persistent mock tests. Engine/profile choices are also exercised by the
 -- opt-in real compiler benchmarks and private-terminal integration suites.
+-- The TeX-pipeline sections run with g:mathpreview_engine = "tex" (suite
+-- baseline); the web path has its own section that switches the setting.
 --
 -- Run:
 --   nvim --headless -u NONE -i NONE -n -l tests/mathpreview_speed.lua
@@ -170,6 +175,8 @@ local compile_plan = nil -- FIFO of {code=, log=, pdf=}; empty/nil = success
 local notes = {}         -- vim.notify capture (warn-once checks)
 local emit_log = {}      -- captured raw terminal output (lifecycle checks)
 local fls_mode = "fls"   -- "fls" = mock writes a synthetic out.fls; "omit" = no .fls
+local node_log = {}      -- completed node (mathweb.js) renders: parsed stdin requests
+local spawn_log = {}     -- every simulated job's tool, in completion order
 
 local function read_text(path)
   local f = io.open(path, "r")
@@ -196,6 +203,9 @@ local function tool_of(cmd)
           or a == "gs" or a == "convert" or a == "identify"
           or a == "rsvg-convert" then
         return a
+      end
+      if a:find("mathweb%.js$") then
+        return "node"
       end
     end
   end
@@ -227,6 +237,45 @@ local function do_convert(argv)
   return { code = 0, stdout = "", stderr = "" }
 end
 
+-- web render plan: FIFO of {ok = false, error = "..."} failure responses
+-- (success is the default; {ok = true, w =, h =} overrides the synthetic
+-- dimensions).  nil/empty = every node render succeeds.
+local web_plan = nil
+
+local function plan_web(list)
+  web_plan = {}
+  for i, r in ipairs(list or {}) do
+    web_plan[i] = r
+  end
+end
+
+-- synthetic mathweb.js run: parse the stdin request, write the svg file and
+-- answer exactly like the real script (one JSON line on stdout, exit code 0)
+local function do_node(job)
+  local ok, req = pcall(vim.fn.json_decode, job.stdin or "")
+  spawn_log[#spawn_log + 1] = "node"
+  if not ok or type(req) ~= "table" then
+    node_log[#node_log + 1] = { stdin_bad = job.stdin or "" }
+    return { code = 0, stdout = '{"ok":false,"error":"bad request JSON"}' }
+  end
+  node_log[#node_log + 1] = req
+  if not ok or type(req) ~= "table" then
+    return { code = 0, stdout = '{"ok":false,"error":"bad request JSON"}' }
+  end
+  if web_plan and #web_plan > 0 then
+    local res = table.remove(web_plan, 1)
+    if not (res.ok and res.ok ~= false) or res.error then
+      return { code = 0,
+        stdout = vim.fn.json_encode({ ok = false,
+          error = res.error or "web render failed (mock)" }) }
+    end
+  end
+  if req.out and req.out:match("%.svg$") then
+    write_file(req.out, '<svg width="200" height="80"></svg>')
+  end
+  return { code = 0, stdout = vim.fn.json_encode({ ok = true, w = 200, h = 80 }) }
+end
+
 -- Synthetic -recorder output: the module parses INPUT lines and records
 -- (mtime, size) per dependency.  The mock lists out.tex plus the .sty/.tex
 -- files found in the job's TEXINPUTS dir (bounded, sorted for determinism).
@@ -254,6 +303,9 @@ end
 
 local function simulate_job(job)
   local tool = job.tool
+  if tool ~= "node" then
+    spawn_log[#spawn_log + 1] = tool
+  end
   if tool == "xelatex" or tool == "pdflatex" then
     -- the module writes out.tex into the workdir BEFORE spawning: record it
     job.doc = read_text(job.dir .. "/out.tex") or job.doc
@@ -290,10 +342,18 @@ local function simulate_job(job)
     return { code = 0, stdout = "", stderr = "" }
   elseif tool == "convert" then
     return do_convert(job.cmd)
+  elseif tool == "node" then
+    return do_node(job)
   elseif tool == "identify" then
     return { code = 0, stdout = "20 10", stderr = "" }
   elseif tool == "rsvg-convert" then
     write_file(job.cmd[#job.cmd], fake_png(20, 10, "svg"))
+    -- real rsvg-convert writes the OUTPUT named by -o (web path: -o png in)
+    for i, a in ipairs(job.cmd) do
+      if a == "-o" and type(job.cmd[i + 1]) == "string" then
+        write_file(job.cmd[i + 1], fake_png(20, 10, "svg"))
+      end
+    end
     return { code = 0, stdout = "", stderr = "" }
   end
   return { code = 0, stdout = "", stderr = "" }
@@ -301,7 +361,7 @@ end
 
 local function sys_mock(cmd, opts, cb)
   local job = { cmd = cmd, cb = cb, tool = tool_of(cmd),
-    dir = nil, outfile = nil, bbox = false }
+    dir = nil, outfile = nil, bbox = false, stdin = opts and opts.stdin or nil }
   for _, a in ipairs(cmd) do
     if type(a) == "string" then
       local d = a:match("^%-output%-directory=(.+)$")
@@ -375,12 +435,20 @@ local function reset_world()
   notes = {}
   emit_log = {}
   fls_mode = "fls"
+  web_plan = nil
+  node_log = {}
+  spawn_log = {}
   -- fresh module instance + pristine settings per test
   for _, k in ipairs({ "preamble_mode", "preamble", "texdir", "profile",
     "idle_timeout", "enabled", "zoom", "cache_size", "padding",
-    "border_width", "border_radius", "border_color", "margin" }) do
+    "border_width", "border_radius", "border_color", "margin", "engine" }) do
     vim.g["mathpreview_" .. k] = nil
   end
+  -- The TeX pipeline sections below run with the web renderer explicitly
+  -- disabled: they own engine/profile selection of the TeX pipeline, the web
+  -- path is exercised in its own section (real nvim has node in PATH, so
+  -- "auto" would otherwise spawn the mock node before every compile).
+  vim.g.mathpreview_engine = "tex"
   M = dofile(module_path)
   if M._tmpdir_path then
     tmpdirs[#tmpdirs + 1] = M._tmpdir_path
@@ -1033,6 +1101,193 @@ T("dependency edits invalidate normal dedupe and zoom, including cache disabled"
   M.zoom_step(1.25)
   drain()
   assert_eq(#compiles(), 3, "zoom cannot render a stale PDF either")
+end)
+
+-- ---------------------------------------------------------------------------
+-- web rendering path: node + MathJax → standalone SVG → rsvg-convert
+-- ---------------------------------------------------------------------------
+-- SPEC (g:mathpreview_engine 'auto' | 'web' | 'tex'; invalid → warn ONCE,
+-- behave as 'auto'):
+--   * 'web': plain latex subjects render via node (web/mathweb.js) +
+--     rsvg-convert; NO tex compile ever.  Loud failure (parse error, missing
+--     node, no output) → failure UI, no fallback.
+--   * 'auto': an existing tex-cache hit is used first (fastest artifact);
+--     otherwise web first, falling back ONCE to the full tex pipeline on a
+--     loud web failure.  Tables and tikz subjects never touch web.
+--   * the web cache is zoom-independent (vector SVG): zoom re-renders and
+--     re-previews re-rasterize the cached svg and never re-run node.
+--   * node receives the subject's TeX with the outer $...$/\[...\] delimiters
+--     stripped plus a display flag.
+--   * the placement sequence ALWAYS emits the forward CUP derived from the
+--     window geometry; only the cursor-restore CUP depends on cursor_cell()
+--     (hourglass-at-the-cursor misplacement fix, diagnostic M._last_place).
+
+local function count_tool(tool)
+  local n = 0
+  for _, t in ipairs(spawn_log) do
+    if t == tool then
+      n = n + 1
+    end
+  end
+  return n
+end
+
+T("web engine: latex renders via node, never compiles, svg is cached", function()
+  setup_buffer({ "Outside.", "$$ E = mc^2 $$", "After." }, "tex")
+  cursor_at(2)
+  vim.g.mathpreview_engine = "web"
+  local st = render_ok("web success")
+  assert_eq(#compiles(), 0, "web render must never compile")
+  assert_eq(#node_log, 1, "exactly one node render")
+  local req = node_log[1]
+  assert_eq(req.tex, "E = mc^2", "outer $$ delimiters stripped for MathJax")
+  assert_eq(req.display, true, "$$ block is display math")
+  assert_true(req.out and req.out:match("%.svg$") ~= nil, "request names an svg output")
+  assert_eq(req.em, 100, "reference em: the svg is zoom-independent")
+  assert_true(st.pdf == nil, "web state has no pdf")
+  assert_true(st.web == true, "state marks the web pipeline")
+  assert_true(st.svg and st.svg:match("%.svg$") ~= nil, "state holds the svg path")
+  -- re-preview of the same subject: cached svg, no second node render
+  M.preview({ force = true, silent = true })
+  drain()
+  assert_eq(#node_log, 1, "cached svg must not re-run node")
+  assert_eq(count_tool("rsvg-convert"), 2, "cached svg re-rasterized")
+  assert_true(M.state ~= nil, "re-render ok")
+end)
+
+T("web engine: inline $ math strips delimiters and reports display=false", function()
+  setup_buffer({ "text $x+y$ more" }, "tex")
+  cursor_at(1, 8)
+  vim.g.mathpreview_engine = "web"
+  render_ok("inline web")
+  assert_eq(#compiles(), 0, "no compile on the web path")
+  assert_eq(#node_log, 1, "one node render")
+  assert_eq(node_log[1].tex, "x+y", "outer $ delimiters stripped")
+  assert_eq(node_log[1].display, false, "inline math flag")
+end)
+
+T("web engine: loud parse error shows the failure UI and never compiles", function()
+  setup_buffer({ "Outside.", "$$ E = mc^2 $$", "After." }, "tex")
+  cursor_at(2)
+  vim.g.mathpreview_engine = "web"
+  plan_web({ { ok = false, error = "MathJax parse error: Missing close brace" } })
+  render_fails("web parse error")
+  assert_eq(#compiles(), 0, "web mode has no tex fallback")
+  assert_eq(#node_log, 1, "one node attempt")
+end)
+
+T("auto engine: loud web failure falls back to the tex pipeline exactly once", function()
+  setup_buffer({ "Outside.", "$$ E = mc^2 $$", "After." }, "tex")
+  cursor_at(2)
+  vim.g.mathpreview_engine = "auto"
+  plan_web({ { ok = false, error = "MathJax parse error: Undefined control sequence" } })
+  local st = render_ok("auto fallback")
+  assert_eq(#node_log, 1, "web tried once")
+  assert_eq(#compiles(), 1, "then the real tex pipeline ran once")
+  assert_true(st.pdf ~= nil, "tex result displayed")
+end)
+
+T("auto engine: an existing tex-cache hit skips the web path", function()
+  setup_buffer({ "Outside.", "$$ E = mc^2 $$", "After." }, "tex")
+  cursor_at(2)
+  render_ok("tex first") -- suite baseline: engine = tex
+  assert_eq(#compiles(), 1, "tex compiled")
+  vim.g.mathpreview_engine = "auto"
+  M.preview({ force = true, silent = true })
+  drain()
+  assert_eq(#node_log, 0, "tex cache hit must not spawn node")
+  assert_eq(#compiles(), 1, "no recompile either")
+  assert_true(M.state ~= nil, "cached pdf re-rendered")
+end)
+
+T("auto engine: tikz subjects go straight to the tex pipeline", function()
+  setup_buffer({ "Outside.", "\\begin{tikzpicture}\\draw(0,0)--(1,1);\\end{tikzpicture}", "After." }, "tex")
+  cursor_at(2)
+  vim.g.mathpreview_engine = "auto"
+  render_ok("tikz")
+  assert_eq(#node_log, 0, "tikz never uses the web path")
+  assert_eq(#compiles(), 1, "tikz compiled by tex")
+end)
+
+T("web state zoom re-render re-rasterizes the cached svg without node", function()
+  setup_buffer({ "Outside.", "$$ E = mc^2 $$", "After." }, "tex")
+  cursor_at(2)
+  vim.g.mathpreview_engine = "web"
+  render_ok("web first")
+  assert_eq(#node_log, 1, "one node render")
+  M.zoom_set(3)
+  M.rerender()
+  drain()
+  assert_eq(#node_log, 1, "zoom must never re-run node")
+  assert_eq(count_tool("rsvg-convert"), 2, "zoom re-rasterizes the svg")
+  assert_true(M.state ~= nil, "zoom render ok")
+end)
+
+T("switching engine re-renders the same subject through the other pipeline", function()
+  setup_buffer({ "Outside.", "$$ E = mc^2 $$", "After." }, "tex")
+  cursor_at(2)
+  render_ok("tex render") -- engine = tex
+  assert_eq(#compiles(), 1, "tex compiled")
+  vim.g.mathpreview_engine = "web"
+  M.preview({ silent = true })
+  drain()
+  assert_eq(#node_log, 1, "engine switch re-rendered via web")
+  assert_eq(#compiles(), 1, "no additional compile")
+  vim.g.mathpreview_engine = "tex"
+  M.preview({ silent = true })
+  drain()
+  assert_eq(#node_log, 1, "switch back: web cache intact but tex pipeline used")
+  assert_eq(#compiles(), 1, "tex pdf still cached: no recompile needed")
+  assert_true(M.state.pdf ~= nil, "state switched back to the tex pipeline")
+end)
+
+T("invalid engine value: warns once and behaves as auto", function()
+  setup_buffer({ "Outside.", "$$ E = mc^2 $$", "After." }, "tex")
+  cursor_at(2)
+  vim.g.mathpreview_engine = "warp"
+  plan_web({ { ok = false, error = "boom (mock)" } })
+  local st = render_ok("invalid engine")
+  assert_eq(#node_log, 1, "auto semantics: web tried first")
+  assert_eq(#compiles(), 1, "auto semantics: tex fallback")
+  local warns = 0
+  for _, n in ipairs(notes) do
+    if n.msg:find("mathpreview_engine", 1, true) then
+      warns = warns + 1
+    end
+  end
+  assert_eq(warns, 1, "warned exactly once")
+end)
+
+T("place_seq always emits the forward CUP (hourglass misplacement fix)", function()
+  -- The placement target cell derives from window geometry alone; only the
+  -- cursor RESTORE may be skipped when cursor_cell() cannot resolve.
+  -- Baseline behavior (frozen module) skipped the forward CUP too, so a
+  -- transient screenpos failure placed the image at the terminal cursor —
+  -- the equation near the top-left = the reported misplaced hourglass.
+  local real_screenpos = vim.fn.screenpos
+  local seq = M._place_seq(123, 100, 60) -- cells 10x20: cell (11, 4)
+  local row0, col0 = seq:match("\27%[(%d+);(%d+)H")
+  assert_true(row0 ~= nil, "forward CUP present with a resolvable cursor")
+  assert_eq(tonumber(row0), 4, "forward CUP row from (x,y) geometry")
+  assert_eq(tonumber(col0), 11, "forward CUP col from (x,y) geometry")
+  local moves = 0
+  for _ in seq:gmatch("\27%[%d+;%d+H") do moves = moves + 1 end
+  assert_eq(moves, 2, "valid cursor: forward + restore CUP")
+  assert_true(M._last_place.cursor ~= nil, "diagnostic records the cursor")
+  -- screenpos failure: forward CUP stays, restore is skipped
+  vim.fn.screenpos = function()
+    return { row = 0, col = 0 }
+  end
+  seq = M._place_seq(124, 100, 60)
+  row0, col0 = seq:match("\27%[(%d+);(%d+)H")
+  assert_true(row0 ~= nil, "forward CUP emitted even when the cursor is unknown")
+  assert_eq(tonumber(row0), 4, "forward CUP still targets the geometry cell")
+  moves = 0
+  for _ in seq:gmatch("\27%[%d+;%d+H") do moves = moves + 1 end
+  assert_eq(moves, 1, "cursor unknown: no restore CUP")
+  assert_true(M._last_place.cursor == nil, "diagnostic: cursor unknown")
+  assert_eq(M._last_place.id, 124, "diagnostic: placed id")
+  vim.fn.screenpos = real_screenpos
 end)
 
 -- ---------------------------------------------------------------------------

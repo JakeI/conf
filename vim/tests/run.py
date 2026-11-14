@@ -11,6 +11,7 @@ SUITES = (
     "mathpreview_protocol.lua",
     "mathpreview_layout.lua",
     "mathpreview_speed.lua",
+    "web_smoke.lua",
     "aipaste_output.lua",
     "proofreading_prompt.py",
     "kitty_parser_unit.py",

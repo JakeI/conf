@@ -249,6 +249,8 @@ local function state_snapshot()
     center = st.center, kind = st.kind, nw = st.nw, nh = st.nh,
     win = st.win and { unpack(st.win) } or nil,
     pdf = st.pdf,
+    svg = st.svg,
+    web = st.web,
     pdf_exists = (st.pdf and vim.fn.filereadable(st.pdf) == 1) or nil,
   }
 end
@@ -410,6 +412,13 @@ end
 
 steps.zoom = function(a)
   return M.zoom_set(a.z)
+end
+
+-- zoom re-render of the live state (user zoom path: M.rerender re-renders
+-- from the cached pdf/svg without any compile)
+steps.zoomrerender = function()
+  M.rerender()
+  return true
 end
 
 steps.transmit = function(a)

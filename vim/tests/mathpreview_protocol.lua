@@ -507,6 +507,7 @@ local function reset_world()
   -- Lifecycle assertions use the full wrapper; engine selection is exercised
   -- by mathpreview_speed.lua and the real compiler/pty suites.
   vim.g.mathpreview_preamble_mode = "full"
+  vim.g.mathpreview_engine = "tex" -- lifecycle only; web path owned by speed
 end
 
 local function setup_buffer(lines, ft)

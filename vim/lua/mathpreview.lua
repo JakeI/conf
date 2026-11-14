@@ -18,8 +18,9 @@
 -- gs -sDEVICE=pngalpha at a density chosen so the content PNG has exactly
 -- the display pixel size (crisp, no rescaling) → ONE ImageMagick pass
 -- composites the content centered over a rounded card: semi-white body
--- (default 40% opaque white), thin muted border, antialiased rounded
--- corners → kitty graphics protocol (chunked base64).  Every subject gets
+-- (default 90% opaque white, very slightly transparent), thin muted border,
+-- antialiased rounded corners → kitty graphics protocol (chunked base64).
+-- Every subject gets
 -- the same card (real content, hourglass/Σ/bug icons, error hints); the
 -- card is always drawn at display pixel size, so border/padding stay
 -- screen-pixel thin under raster scaling and zoom.  Placements are put at
@@ -27,6 +28,18 @@
 -- renders near-fullscreen, centered in the ACTIVE window's buffer text
 -- viewport (line-number/sign/fold columns, winbar, split origin and
 -- statusline respected).
+--
+-- Fast web path for plain LaTeX subjects (g:mathpreview_engine, default
+-- "auto"): node + MathJax (physics package included, so \qty & friends work)
+-- renders the TeX to a standalone SVG in ~0.4 s — several times faster than
+-- the ~1.0-3.0 s pdfLaTeX/XeLaTeX compiles — and rsvg-convert rasterizes it
+-- before the same card composite.  MathJax is an approximation: no
+-- \usepackage, no tikz, no personal macros, so "auto" falls back ONCE to the
+-- real TeX pipeline whenever the web render fails loudly (missing node or
+-- mathjax-full, parse error, unknown environment).  "web" forces the web
+-- path (bug icon on failure), "tex" always compiles like before.  The LaTeX
+-- preamble settings do not apply to the web path; zoom re-renders only
+-- re-rasterize the cached SVG (never re-run node).
 --
 -- Latency: the compiled pdf is cached in M.state, so zoom changes re-run
 -- only ghostscript (+ the backdrop composite) — no LaTeX recompile.  While
@@ -98,21 +111,32 @@
 --                               greek.sty macros/Unicode are NOT guaranteed
 --                               to compile there).  Invalid values warn once
 --                               and behave as 'auto'.
---   vim.g.mathpreview_cache_size  how many compiled PDFs are kept for
---                               session reuse (default 8, 0 disables).
---                               Reuse is keyed by the compile identity
---                               (subject + profile/engine/preamble settings,
---                               never zoom/frame/mode) and re-validated
---                               against the -recorder out.fls INPUT file
---                               stats, so editing greek.sty/tikz.tex in
---                               place invalidates while unrelated texdir
---                               changes do not.  M._clear_compile_cache()
---                               drops it explicitly (benchmarks/profilers
---                               should also set cache_size = 0 to measure
---                               true first renders).  Resolved engine
---                               executables are memoized per session
---                               (exepath is slow on large texlive bin dirs);
---                               M._clear_engine_cache() re-resolves them.
+--   vim.g.mathpreview_cache_size  how many compiled PDFs (and web SVGs) are
+--                               kept for session reuse (default 8, 0
+--                               disables).  Reuse is keyed by the compile
+--                               identity (subject + profile/engine/preamble
+--                               settings, never zoom/frame/mode) and
+--                               re-validated against the -recorder out.fls
+--                               INPUT file stats, so editing
+--                               greek.sty/tikz.tex in place invalidates
+--                               while unrelated texdir changes do not.
+--                               M._clear_compile_cache() drops it explicitly
+--                               (benchmarks/profilers should also set
+--                               cache_size = 0 to measure true first
+--                               renders).  Resolved engine executables are
+--                               memoized per session (exepath is slow on
+--                               large texlive bin dirs);
+--                               M._clear_engine_cache() re-resolves them;
+--                               M._clear_web_cache() drops web SVGs.
+--   vim.g.mathpreview_engine   renderer for plain LaTeX subjects (tables and
+--                               tikz always compile): 'auto' (default) tries
+--                               the fast node+MathJax web path first (after
+--                               an existing tex-cache hit) and falls back
+--                               ONCE to the real TeX pipeline on loud web
+--                               failures; 'web' always web (failure → bug
+--                               icon); 'tex' always the real TeX pipeline.
+--                               The web path ignores the LaTeX preamble
+--                               settings (MathJax is an approximation).
 --   vim.g.mathpreview_texdir    tex dir on TEXINPUTS (default "~/conf/tex")
 --   vim.g.mathpreview_zoom      display size multiplier for LaTeX renders
 --                               (default 2; the natural 12pt math height is
@@ -1661,8 +1685,11 @@ function M._job_count()
   return count
 end
 
-local function run(cmd, seq, cb)
+local function run(cmd, seq, cb, extra)
   local opts = { text = true, timeout = gvar("timeout", 15) * 1000 }
+  if extra then
+    for k, v in pairs(extra) do opts[k] = v end
+  end
   local record = {}
   active_jobs[record] = true
   local ok, res = pcall(vim.system, cmd, opts, function(r)
@@ -1713,13 +1740,14 @@ local function stage_end(mark)
   end
 end
 
--- run() with an optional profiling mark around one pipeline stage
-local function run_stage(stage, cmd, seq, cb)
+-- run() with an optional profiling mark around one pipeline stage; `extra`
+-- (e.g. {stdin = ...}) is forwarded to run()/vim.system
+local function run_stage(stage, cmd, seq, cb, extra)
   local mark = stage_begin(stage)
   run(cmd, seq, function(res)
     stage_end(mark)
     cb(res)
-  end)
+  end, extra)
 end
 
 -- ---------------------------------------------------------------------------
@@ -1939,6 +1967,256 @@ function M._clear_compile_cache()
   for i = #compile_order, 1, -1 do table.remove(compile_order, i) end
 end
 
+-- shared tail of every vector pipeline: fit the content png into the frame
+-- budget and composite it over the rounded card.  `png` is a file whose
+-- pixels are the CONTENT (no frame); card border/padding are drawn at display
+-- pixel size, so they never stretch.
+local function card_finish(png, w, h, seq, cb)
+  local _, _, vw, vh = M._window_px()
+  local cw, ch = unpack(M.cell_size())
+  local aw, ah = M._content_avail(vw, vh, cw, ch)
+  local scale = math.min(1, aw / w, ah / h)
+  local dw, dh = math.max(1, math.floor(w * scale)), math.max(1, math.floor(h * scale))
+  local content = { "(", png, "-resize", ("%dx%d!"):format(dw, dh), ")" }
+  local framed = M._workdir(seq) .. "/out_framed.png"
+  run_stage("composite", M._decorate_argv(content, dw, dh, framed), seq, function(res)
+    local d, W, H
+    if res_ok(res) then
+      d, W, H = read_decorated(framed)
+    end
+    if d then
+      cb(d, W, H)
+      return
+    end
+    -- decoration failed: fall back to the undecorated content
+    local data = readfile(png)
+    if data then
+      cb(data, w, h)
+    else
+      cb(nil, "composite produced no png")
+    end
+  end)
+end
+
+-- ---------------------------------------------------------------------------
+-- web rendering path: node + MathJax → standalone SVG → rsvg-convert
+-- ---------------------------------------------------------------------------
+-- Measured motivation: a full TeX compile costs ~1.0-3.0 s per equation; the
+-- MathJax path (node, one shot) renders in ~0.4 s and rsvg rasterization +
+-- the card composite add ~50 ms.  MathJax is an APPROXIMATION of LaTeX: no
+-- \usepackage, no tikz, no personal macros (greek.sty), so it will not work
+-- for every subject.  g:mathpreview_engine selects the path:
+--   "web"  always web for LaTeX subjects (no TeX fallback)
+--   "tex"  always the real TeX pipeline (previous behavior, untouched)
+--   "auto" (default) web first; on ANY loud web failure (missing node,
+--          missing mathjax-full, parse error, no output) fall back ONCE to
+--          the TeX pipeline.  Web success → no TeX involved at all.
+-- Only plain LaTeX subjects use web (tables and tikz go straight to TeX;
+-- typst/raster/svg/pdffile are unaffected).  The LaTeX preamble settings do
+-- NOT apply to the web path; the SVG is cached per render key (zoom-
+-- independent: it is vector and re-rasterized at any size), so zoom
+-- re-renders rerun only rsvg + composite — never node.
+local web_order = {} -- LRU order, oldest first: { key, dir, svg }
+
+-- resolve the renderer script next to this module (…/vim/lua → …/vim/web)
+local web_script
+do
+  local src = (debug and debug.getinfo) and debug.getinfo(1, "S").source or ""
+  local here = src:sub(1, 1) == "@" and src:sub(2) or src
+  web_script = fn.fnamemodify(here, ":h") .. "/../web/mathweb.js"
+end
+
+-- engine mode: "auto" | "web" | "tex" (invalid → warn once, behave as auto)
+local engine_warned = false
+local function engine_mode()
+  local v = gvar("engine", "auto")
+  if v == "web" or v == "tex" then
+    return v
+  end
+  if v ~= "auto" and not engine_warned then
+    engine_warned = true
+    notify(("invalid g:mathpreview_engine %s (use auto|web|tex): using auto")
+      :format(tostring(v)))
+  end
+  return "auto"
+end
+M._engine_mode = engine_mode -- test hook
+
+-- web identity: node binary + renderer script + mathjax-full presence.  A
+-- changed script or library re-keys the web cache (like engine_identity does
+-- for TeX engines).  nil when node or the script is unusable.
+local function web_identity()
+  local node = engine_path("node")
+  if node == "" then
+    return nil
+  end
+  local sig = web_script and file_signature(web_script) or "missing"
+  local lib = uv.fs_stat(web_script and (fn.fnamemodify(web_script, ":h")
+    .. "/node_modules/mathjax-full/package.json") or "")
+  return table.concat({ node, web_script, sig,
+    lib and table.concat({ lib.size, lib.mtime.sec }, ":") or "missing" }, ":")
+end
+M._web_identity = web_identity -- test hook
+
+-- strip the outer math delimiters the subject carries ($...$ / \[...\]) and
+-- report whether the content is display math; MathJax takes bare TeX plus a
+-- display flag, a literal leading $ would be parsed as a macro escape
+local function web_tex(subject)
+  local tex = subject.code or ""
+  local disp = true
+  if tex:sub(1, 1) == "$" and tex:sub(-1) == "$" and #tex >= 2 then
+    tex, disp = tex:sub(2, -2), false
+  end
+  tex = tex:gsub("^\\%[%s*", ""):gsub("%s*\\%]$", "")
+  return tex, disp
+end
+M._web_tex = web_tex -- test hook
+
+-- compile identity of a web subject (zoom-independent: the SVG is vector)
+local function web_key(subject)
+  local ident = web_identity()
+  if not ident then
+    return nil
+  end
+  local tex, disp = web_tex(subject)
+  return table.concat({ "web", tex, ident, tostring(disp) }, "\0")
+end
+
+local function web_store(key, dir, svg, w, h)
+  if cache_size() <= 0 then
+    return
+  end
+  for i = #web_order, 1, -1 do
+    if web_order[i].key == key then
+      table.remove(web_order, i)
+    end
+  end
+  -- w/h are the SVG's px dimensions at the reference em (100): they scale to
+  -- any display size because the SVG is vector
+  web_order[#web_order + 1] = { key = key, dir = dir, svg = svg, w = w, h = h }
+  while #web_order > cache_size() do
+    local old = table.remove(web_order, 1)
+    if not (M.state and M.state.dir == old.dir) and old.dir ~= dir then
+      pcall(fn.delete, old.dir, "rf")
+    end
+  end
+end
+
+-- cached svg for a web key; only when the file still exists
+local function web_lookup(key)
+  if cache_size() <= 0 or not key then
+    return nil
+  end
+  for i = #web_order, 1, -1 do
+    local e = web_order[i]
+    if e.key == key then
+      if fn.filereadable(e.svg) == 1 then
+        table.remove(web_order, i) -- MRU refresh
+        web_order[#web_order + 1] = e
+        return e, e.w, e.h
+      end
+      table.remove(web_order, i)
+      if not (M.state and M.state.dir == e.dir) then
+        pcall(fn.delete, e.dir, "rf")
+      end
+      return nil
+    end
+  end
+  return nil
+end
+
+function M._clear_web_cache()
+  for _, e in ipairs(web_order) do
+    if not (M.state and M.state.dir == e.dir) then
+      pcall(fn.delete, e.dir, "rf")
+    end
+  end
+  for i = #web_order, 1, -1 do table.remove(web_order, i) end
+end
+
+-- rasterize the cached SVG at content pixel size (w, h) and composite the
+-- card; em_px = cell height * zoom matches the TeX pipeline (12 pt em drawn
+-- one cell tall) — a full mode additionally upscales to fill the viewport
+-- budget (TeX's density-fitting equivalent)
+local function web_rasterize(svg, w0, h0, mode, seq, cb)
+  local _, _, vw, vh = M._window_px()
+  local cw, chh = unpack(M.cell_size())
+  local aw, ah = M._content_avail(vw, vh, cw, chh)
+  local w, h = w0, h0
+  if mode == "full" then
+    local s = M._fit_scale(w0, h0, 1, aw, ah)
+    w, h = math.max(1, math.floor(w0 * s + 0.5)), math.max(1, math.floor(h0 * s + 0.5))
+  end
+  local png = M._workdir(seq) .. "/web.png"
+  run_stage("rsvg", { "rsvg-convert", "-w", tostring(w), "-h", tostring(h),
+    "-o", png, svg }, seq, function(res)
+    if not res_ok(res) or fn.filereadable(png) ~= 1 then
+      cb(nil, "rsvg-convert failed")
+      return
+    end
+    card_finish(png, w, h, seq, cb)
+  end)
+end
+
+-- render a LaTeX subject through the web path; cb(nil, msg, {loud=true}) on
+-- failure so the caller can decide the tex fallback (auto) or the bug icon
+-- (engine = "web")
+local function render_web(subject, mode, seq, cb)  local key = web_key(subject)
+  if not key then
+    cb(nil, "web renderer unavailable (node or web/mathweb.js missing)",
+      { loud = true })
+    return
+  end
+  local cached, cw0, ch0 = web_lookup(key)
+  if cached then
+    local em = select(2, unpack(M.cell_size())) * cur_zoom()
+    local w0 = math.max(1, math.floor((cw0 or cached.w) * em / 100 + 0.5))
+    local h0 = math.max(1, math.floor((ch0 or cached.h) * em / 100 + 0.5))
+    web_rasterize(cached.svg, w0, h0, mode, seq, function(png, w, h)
+      if png then
+        cb(png, w, h, { dir = cached.dir, svg = cached.svg, web = true })
+      else
+        cb(nil, w, { loud = true })
+      end
+    end)
+    return
+  end
+  local dir = M._workdir(seq)
+  local svg = dir .. "/out.svg"
+  local em = select(2, unpack(M.cell_size())) * cur_zoom()
+  local tex, disp = web_tex(subject)
+  local req = vim.fn.json_encode({
+    tex = tex,
+    display = disp,
+    em = 100, -- reference em: cached SVG is zoom-independent, rsvg resizes
+    out = svg,
+  })
+  run_stage("web-render", { engine_path("node"), web_script }, seq, function(res)
+    local ok, out = pcall(fn.json_decode, res and res.stdout or "")
+    if res_ok(res) and ok and type(out) == "table" and out.ok and out.w > 0
+        and fn.filereadable(svg) == 1 then
+      web_store(key, dir, svg, out.w, out.h)
+      -- the SVG was written at the reference em (100 px/em): the display size
+      -- scales it to em_px = cell height * zoom, TeX's 12 pt convention
+      local w0 = math.max(1, math.floor(out.w * em / 100 + 0.5))
+      local h0 = math.max(1, math.floor(out.h * em / 100 + 0.5))
+      web_rasterize(svg, w0, h0, mode, seq, function(png, w, h)
+        if png then
+          cb(png, w, h, { dir = dir, svg = svg, web = true })
+        else
+          cb(nil, w, { loud = true })
+        end
+      end)
+      return
+    end
+    local why = (ok and type(out) == "table" and not out.ok and out.error)
+      or (res and ("exit code " .. tostring(res.code))) or "spawn failed"
+    if res and res.code == 124 then why = "timed out" end
+    cb(nil, "web render failed (" .. why .. ")", { loud = true })
+  end, { stdin = req .. "\n" })
+end
+M._render_web = render_web -- test hook
+
 -- drop workdirs of finished/superseded renders, but never the one holding
 -- the cached pdf of the live state (zoom re-renders re-read that pdf)
 function M._clean_workdirs(keep)
@@ -1947,6 +2225,7 @@ function M._clean_workdirs(keep)
   if keep then retained[keep] = true end
   if M.state and M.state.dir then retained[M.state.dir] = true end
   for _, entry in ipairs(compile_order) do retained[entry.dir] = true end
+  for _, entry in ipairs(web_order) do retained[entry.dir] = true end
   local scandir = uv.fs_scandir(root)
   if not scandir then
     return
@@ -1975,6 +2254,10 @@ local function render_key(subject)
   if subject.kind == "latex" or subject.kind == "table" then
     local key = compile_key(subject)
     parts[#parts + 1] = key
+    -- the renderer switch selects between the web and TeX pipelines for
+    -- plain latex subjects; switching must produce a fresh render state
+    parts[#parts + 1] = (subject.kind == "latex" and not subject.tikz)
+      and engine_mode() or "tex"
     local deps = M.state and M.state.compile_identity == key and M.state.deps
     if not deps then
       for _, entry in ipairs(compile_order) do
@@ -2000,37 +2283,11 @@ end
 local function pdf_to_png(pdf, mode, seq, cb)
   local dir = M._workdir(seq)
   local png = dir .. "/out.png"
-  local framed = dir .. "/out_framed.png"
 
   -- draw the card at display dimensions and composite the content into it
   -- (one pass: body fill at bg_alpha, border stroke, rounded clipping)
   local function finish(w, h)
-    -- Corner previews can also exceed a split's viewport. Fit the content
-    -- inside the frame budget in the existing composite pass (and cover
-    -- fullscreen rounding/minimum-density limits without another gs run).
-    local _, _, vw, vh = M._window_px()
-    local cw, ch = unpack(M.cell_size())
-    local aw, ah = M._content_avail(vw, vh, cw, ch)
-    local scale = math.min(1, aw / w, ah / h)
-    local dw, dh = math.max(1, math.floor(w * scale)), math.max(1, math.floor(h * scale))
-    local content = { "(", png, "-resize", ("%dx%d!"):format(dw, dh), ")" }
-    run_stage("composite", M._decorate_argv(content, dw, dh, framed), seq, function(res)
-      local d, W, H
-      if res_ok(res) then
-        d, W, H = read_decorated(framed)
-      end
-      if d then
-        cb(d, W, H)
-        return
-      end
-      -- decoration failed: fall back to the undecorated content
-      local data = readfile(png)
-      if data then
-        cb(data, w, h)
-      else
-        cb(nil, "gs produced no png")
-      end
-    end)
+    card_finish(png, w, h, seq, cb)
   end
 
   local function to_png(density, refit)
@@ -2091,38 +2348,12 @@ local function pdf_to_png(pdf, mode, seq, cb)
   end
 end
 
--- vector: compile (or existing pdf) → pdf_to_png
-local function render_vector(subject, mode, seq, cb)
+-- the real TeX pipeline for latex/table subjects (compile identity → cache →
+-- pdfLaTeX/XeLaTeX wrapper → pdf): untouched by the web path except that the
+-- web dispatcher below may call it as the auto-mode fallback
+local function render_tex(subject, mode, seq, cb)
   local dir = M._workdir(seq)
   local pdf = dir .. "/out.pdf"
-  if subject.kind == "pdffile" then
-    local src = subject.path
-    pdf_to_png(src, mode, seq, function(data, w, h)
-      cb(data, w, h, { pdf = src })
-    end)
-    return
-  end
-  if subject.kind == "typst" then
-    local typ = dir .. "/out.typ"
-    local f = io.open(typ, "w")
-    if not f then cb(nil, "cannot write Typst preview source"); return end
-    f:write(M._typst_document(subject.code))
-    f:close()
-    os.remove(pdf)
-    run_stage("compile", { "typst", "compile", "--format", "pdf", typ, pdf }, seq, function(res)
-      if not res_ok(res) or fn.filereadable(pdf) ~= 1 then
-        cb(nil, "Typst compile failed"); return
-      end
-      pdf_to_png(pdf, mode, seq, function(data, w, h)
-        cb(data, w, h, { pdf = pdf, dir = dir })
-      end)
-    end)
-    return
-  end
-  if subject.kind ~= "latex" and subject.kind ~= "table" then
-    cb(nil, "unknown subject kind " .. tostring(subject.kind))
-    return
-  end
   local key = compile_key(subject)
   local cached = cache_lookup(key)
   if cached then
@@ -2182,6 +2413,76 @@ local function render_vector(subject, mode, seq, cb)
   end
   local profile = M._latex_profile(subject)
   attempt(profile, profile.auto == true)
+end
+
+-- vector: pdffile/typst keep their own pipelines; latex/table subjects may
+-- take the fast web path (node + MathJax → SVG → rsvg-convert) depending on
+-- g:mathpreview_engine.  In "auto" a tex-cache hit is used first (an existing
+-- pdf re-renders faster than web renders) and otherwise web is tried before
+-- TeX, falling back to the full TeX pipeline on loud web failures.  In "web"
+-- mode the tex cache is ignored (explicitly requested renderer); in "tex"
+-- mode this behaves exactly as before the web path existed.
+local function render_vector(subject, mode, seq, cb)
+  local dir = M._workdir(seq)
+  local pdf = dir .. "/out.pdf"
+  if subject.kind == "pdffile" then
+    local src = subject.path
+    pdf_to_png(src, mode, seq, function(data, w, h)
+      cb(data, w, h, { pdf = src })
+    end)
+    return
+  end
+  if subject.kind == "typst" then
+    local typ = dir .. "/out.typ"
+    local f = io.open(typ, "w")
+    if not f then cb(nil, "cannot write Typst preview source"); return end
+    f:write(M._typst_document(subject.code))
+    f:close()
+    os.remove(pdf)
+    run_stage("compile", { "typst", "compile", "--format", "pdf", typ, pdf }, seq, function(res)
+      if not res_ok(res) or fn.filereadable(pdf) ~= 1 then
+        cb(nil, "Typst compile failed"); return
+      end
+      pdf_to_png(pdf, mode, seq, function(data, w, h)
+        cb(data, w, h, { pdf = pdf, dir = dir })
+      end)
+    end)
+    return
+  end
+  if subject.kind ~= "latex" and subject.kind ~= "table" then
+    cb(nil, "unknown subject kind " .. tostring(subject.kind))
+    return
+  end
+  -- web eligibility: plain LaTeX only — tables use tabular and tikz pictures
+  -- are TeX-native, MathJax supports neither
+  local emode = (subject.kind == "latex" and not subject.tikz)
+    and engine_mode() or "tex"
+  if emode == "tex" then
+    render_tex(subject, mode, seq, cb)
+    return
+  end
+  if emode == "auto" then
+    local key = compile_key(subject)
+    local cached = cache_lookup(key)
+    if cached then
+      pdf_to_png(cached.pdf, mode, seq, function(data, w, h)
+        cb(data, w, h, { pdf = cached.pdf, dir = cached.dir })
+      end)
+      return
+    end
+  end
+  render_web(subject, mode, seq, function(png, w, h, info)
+    if png then
+      cb(png, w, h, info)
+      return
+    end
+    if emode == "auto" then
+      -- loud web failure → exactly one real-TeX attempt (never a loop)
+      render_tex(subject, mode, seq, cb)
+    else
+      cb(nil, w) -- engine = "web": loud failure → bug icon + hint
+    end
+  end)
 end
 
 -- raster / svg: dimensions → display size (raster_scale × zoom, clamped to
@@ -2724,6 +3025,8 @@ function M.preview(opts)
       nh = (info and info.nh) or h,
       mode = mode, win = { M._window_px() },
       pdf = info and info.pdf or nil,
+      svg = info and info.svg or nil,
+      web = info and info.web or nil,
       dir = info and info.dir or nil,
       subject = subject, kind = subject.kind,
       compile_identity = (subject.kind == "latex" or subject.kind == "table")
