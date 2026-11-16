@@ -1,0 +1,47 @@
+# Personal settings; the installer links this file into the user-config directory.
+# Command-line flags override environment variables, which override this file.
+sources:
+  - path: /mnt/c/Users/dm5635/Documents/Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe!App/Audioaufzeichnungen
+    trash_after_days: 7
+  - path: /mnt/c/Users/dm5635/Music/StreamTap
+    trash_after_days: 7
+
+vault_dir: /mnt/d/val/note/vault
+transcripts_dir: /mnt/d/val/note/vault/transcriptions
+timezone: Europe/Berlin
+# Preserve the existing status-file location for compatibility.
+status_file: /tmp/transcrber-status.json
+
+transcribe:
+  model: small
+  engine: local
+  language: ""
+  diarization: true
+  timestamps: false
+
+kit:
+  # Relative to ~/.config/transcriber (or the platform's equivalent),
+  # NOT relative to this symlink's target in ~/conf.
+  api_key_file: kit-api-key
+  base_url: https://ki-toolbox.scc.kit.edu/api/v1
+  model: whisper-1
+  timeout_seconds: 120
+
+summary:
+  model: kit/alias.medium-local
+  agent: transcriber-summary
+  timeout_seconds: 900
+  zotero: true
+  max_repair_attempts: 2
+
+opencode:
+  bin: ~/.opencode/bin/opencode
+  workdir: /tmp/opencode
+
+monitor:
+  enabled: true
+  port: 8765
+
+run:
+  cleanup: true
+  nice: 10

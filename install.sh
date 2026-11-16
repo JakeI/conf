@@ -69,6 +69,7 @@ ln zellij/config.kdl                 $HOME/.config/zellij/config.kdl
 ln nu/config.nu                      $HOME/.config/nushell/config.nu
 ln nu/env.nu                         $HOME/.config/nushell/env.nu
 ln utt/utt-reporter.py               $HOME/bin/utt-reporter
+ln transcriber/config.yaml           ${XDG_CONFIG_HOME:-$HOME/.config}/transcriber/config.yaml
 cp colors/kit-color-palatte.gpl      /mnt/c/Users/dm5635/AppData/Roaming/inkscape/palettes/kit-color-palatte.gpl
 cp jmedia/jmedia-uri.ps1             /mnt/c/Users/dm5635/bin/jmedia-uri.ps1
 EOF
@@ -89,6 +90,7 @@ mkdir -p $HOME/.config/zathura
 mkdir -p $HOME/.config/Code/User
 mkdir -p $HOME/.config/Code/User/snippets
 mkdir -p $HOME/.config/zellij
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/transcriber"
 
 
 SCRIPT=$(realpath "$0")
