@@ -843,7 +843,13 @@ the embedded `<script>`/`<style>` blocks).
   (ABI 14/15, revisions pinned by `nvim-treesitter/lua/nvim-treesitter/
   parsers.lua` so they match the queries the plugin bundles in
   `runtime/queries/{svelte,javascript,html,css}` — those ship highlights,
-  injections, folds, indents and locals).
+  injections, folds, indents and locals). Follow-up the same day: real
+  components use `<script lang="ts">` / `<style lang="scss">`, and the
+  inherited `html_tags` injection fragment maps those to the `typescript`
+  and `scss` parsers — without them the script block stayed unhighlighted.
+  Installed `typescript` (ABI 14, tree-sitter/tree-sitter-typescript at the
+  pinned `tsx`/`typescript` revision) and `scss` (ABI 13,
+  serenadeai/tree-sitter-scss) the same way.
 - **Filetype detection**: `vim/ftdetect/svelte.vim` (`*.svelte → setf
   svelte`, matching `klog.vim`/`uttlog.vim` style). The generic
   `FileType → vim.treesitter.start` hook in `lua/plugins.lua` then starts the
