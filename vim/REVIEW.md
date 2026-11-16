@@ -846,10 +846,26 @@ the embedded `<script>`/`<style>` blocks).
   injections, folds, indents and locals). Follow-up the same day: real
   components use `<script lang="ts">` / `<style lang="scss">`, and the
   inherited `html_tags` injection fragment maps those to the `typescript`
-  and `scss` parsers — without them the script block stayed unhighlighted.
-  Installed `typescript` (ABI 14, tree-sitter/tree-sitter-typescript at the
-  pinned `tsx`/`typescript` revision) and `scss` (ABI 13,
-  serenadeai/tree-sitter-scss) the same way.
+  and `scss` parsers — installed those too (`typescript` ABI 14 from
+  tree-sitter/tree-sitter-typescript, `scss` ABI 13 from
+  serenadeai/tree-sitter-scss), same way.
+- **Gotcha for manual parser installs (the actual cause of "still no
+  highlighting at all")**: on the nvim-treesitter main branch the queries
+  live in the plugin's `runtime/queries/<lang>/` — which is NOT reachable
+  through runtimepath (`nvim_get_runtime_file` does not look into an
+  `<rtp-entry>/runtime/` subdirectory). `:TSInstall` therefore SYMLINKS each
+  language's queries into `~/.local/share/nvim/site/queries/<lang>/`
+  (`install.lua:do_link_queries`; the Nov 2 entries there are exactly that).
+  Installing only the `.so` leaves the highlight query missing entirely:
+  `vim.treesitter.query.get('svelte','highlights')` returns nil, the
+  highlighter attaches with nothing to draw, and the buffer shows no
+  highlighting anywhere. Fixed by symlinking `svelte`, `javascript`, `css`,
+  `typescript` and `scss` into `site/queries/` exactly like the installer
+  does. Verified end to end by capturing a real nvim session in tmux
+  (`capture-pane -e`): tags/attributes/strings, the injected TS block
+  (`type`, `string`, punctuation, `import`/`const` via the javascript
+  inheritance) and the svelte `{#each}`/`{@const}` markup all paint with
+  colors.
 - **Filetype detection**: `vim/ftdetect/svelte.vim` (`*.svelte → setf
   svelte`, matching `klog.vim`/`uttlog.vim` style). The generic
   `FileType → vim.treesitter.start` hook in `lua/plugins.lua` then starts the
