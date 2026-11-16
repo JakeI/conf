@@ -866,6 +866,17 @@ the embedded `<script>`/`<style>` blocks).
   (`type`, `string`, punctuation, `import`/`const` via the javascript
   inheritance) and the svelte `{#each}`/`{@const}` markup all paint with
   colors.
+- **Second gotcha — inherited query fragments**: query files `; inherits:`
+  fragments that need their own `site/queries/` symlink too. The
+  typescript/javascript query chains are `typescript → ecma`,
+  `javascript → ecma,jsx`; without `ecma`+`jsx` linked, every generic
+  keyword pattern silently disappears — `import`, `from`, `const`, `let`,
+  `function`, `class`, `if`, `for`, `return` rendered as plain text while
+  type/punctuation captures (defined in the language's own file) still
+  worked. Diagnosed by enumerating `query:iter_captures` on a plain `.ts`
+  buffer: 15 captures before, 133 after linking `ecma`/`jsx`. Full inherit
+  map for the installed languages: svelte→html, html_tags (both linked);
+  javascript→ecma, jsx; typescript→ecma; scss→css; html→html_tags.
 - **Filetype detection**: `vim/ftdetect/svelte.vim` (`*.svelte → setf
   svelte`, matching `klog.vim`/`uttlog.vim` style). The generic
   `FileType → vim.treesitter.start` hook in `lua/plugins.lua` then starts the
