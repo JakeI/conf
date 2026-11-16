@@ -823,10 +823,33 @@ pre-card design had no body at all, so the card read as a solid white slab.
 The default is now `g:mathpreview_bg_alpha = 0.9` (very slightly transparent,
 frame/border unchanged); 0 still means a fully transparent body.
 
-Verification: speed suite grew to 57 scenarios (web engine switch, delimiters
+verification: speed suite grew to 57 scenarios (web engine switch, delimiters
 stripping, loud-failure fallback, cached-svg rerender, invalid-engine
 warn-once, forward-CUP red-proof); a real-pty scenario drives the REAL
 node+MathJax pipeline end to end (correct corner, zoom re-render without
 node); `tests/web_smoke.lua` (run.py suite #5) exercises the real web render
 in headless nvim; real-pty suites now sim 10 / real 9 (incl. web) / through
 Zellij.
+
+## Svelte syntax highlighting (2026-11-16)
+
+`.svelte` files previously opened with no highlighting (and even `:setf
+svelte` alone would not help — no svelte treesitter parser was installed, and
+neither were the js/css/html parsers that svelte's `injections.scm` needs for
+the embedded `<script>`/`<style>` blocks).
+
+- **Parsers installed** (compiled with gcc like the existing ones in
+  `~/.local/share/nvim/site/parser/`): `svelte`, `javascript`, `html`, `css`
+  (ABI 14/15, revisions pinned by `nvim-treesitter/lua/nvim-treesitter/
+  parsers.lua` so they match the queries the plugin bundles in
+  `runtime/queries/{svelte,javascript,html,css}` — those ship highlights,
+  injections, folds, indents and locals).
+- **Filetype detection**: `vim/ftdetect/svelte.vim` (`*.svelte → setf
+  svelte`, matching `klog.vim`/`uttlog.vim` style). The generic
+  `FileType → vim.treesitter.start` hook in `lua/plugins.lua` then starts the
+  svelte parser; no plugin config change was needed.
+
+Verification: `tree-sitter parse` on a representative component (script +
+markup + style) produces a clean tree with the pinned revision; note that
+`vimtex`'s tex highlighter is untouched and tex files still bypass treesitter
+per the existing rule in `lua/plugins.lua`.
