@@ -5,6 +5,8 @@ sources:
     trash_after_days: 7
   - path: /mnt/c/Users/dm5635/Music/StreamTap
     trash_after_days: 7
+  - discover: voice-recorder
+    trash_after_days: 7
 
 vault_dir: /mnt/d/val/note/vault
 transcripts_dir: /mnt/d/val/note/vault/transcriptions
