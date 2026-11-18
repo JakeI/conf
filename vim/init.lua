@@ -460,10 +460,44 @@ vim.keymap.set("n", "<leader>dv", "<Cmd>set virtualedit+=all<CR>", { desc = "all
 -- combining characters / digraphs (ported from old config)
 extras.digraphs()
 
--- markdown PDF preview (kept from old config)
-vim.keymap.set("n", "<leader>sP",
-  function() vim.fn.system({ "zathura", "--fork", "/tmp/nvim-current-md.pdf" }) end,
-  { desc = "open current markdown preview in zathura" })
+-- markdown PDF preview (kept from old config). Inside zellij, zathura would
+-- open as its own zellij tab/window outside the layout — render the preview
+-- in a neovim terminal split (mdcat piped through less) instead.
+vim.keymap.set("n", "<leader>sP", function()
+  if vim.env.ZELLIJ then
+    local file = vim.api.nvim_buf_get_name(0)
+    if file == "" then
+      vim.notify("sP: current buffer has no file", vim.log.levels.WARN)
+      return
+    end
+    vim.cmd("rightbelow vnew") -- a terminal must not reuse the source buffer
+    vim.fn.jobstart({ "sh", "-c", "mdcat --ansi " .. vim.fn.shellescape(file) .. " | less -R" },
+      { term = true })
+    vim.cmd("wincmd p") -- keep the cursor in the markdown buffer
+  else
+    vim.fn.system({ "zathura", "--fork", "/tmp/nvim-current-md.pdf" })
+  end
+end, { desc = "preview current markdown (zellij: mdcat split, else zathura)" })
+
+-- started as `nvim notes.md`: also open the TOC sidebar (skipped when the
+-- terminal is too small for an 80-column markdown window); the cursor stays
+-- in the markdown buffer
+if vim.fn.argc() == 1 and vim.fn.argv(0):match("%.md$") then
+  local grp = vim.api.nvim_create_augroup("MarkdownTocStartup", { clear = true })
+  local id
+  id = vim.api.nvim_create_autocmd("FileType", {
+    group = grp,
+    pattern = "markdown",
+    callback = function(args)
+      if vim.api.nvim_buf_get_name(args.buf)
+          ~= vim.fn.fnamemodify(vim.fn.argv(0), ":p") then
+        return -- some other markdown buffer opened first
+      end
+      vim.api.nvim_del_autocmd(id) -- fire only for the startup file
+      vim.schedule(function() require("markdown_toc").open_auto() end)
+    end,
+  })
+end
 
 -- Pons dictionary lookup
 vim.keymap.set("n", "<leader>se",

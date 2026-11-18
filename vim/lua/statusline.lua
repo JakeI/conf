@@ -89,6 +89,11 @@ function M.statusline()
   -- %! expressions run in the focused window, not necessarily the window being drawn.
   local win = tonumber(vim.g.statusline_winid) or vim.api.nvim_get_current_win()
   local buf = vim.api.nvim_win_get_buf(win)
+  -- TOC sidebars (lua/markdown_toc.lua): show what it is and whose TOC it is
+  if vim.b[buf].markdown_toc then
+    local name = vim.api.nvim_buf_get_name(buf):match("[^/]+$") or "[No Name]"
+    return "%#StatusLine# TOC: %<" .. escape(name) .. " "
+  end
   local ft = vim.bo[buf].filetype
   local mode = modes[vim.fn.mode()] or vim.fn.mode():upper()
 

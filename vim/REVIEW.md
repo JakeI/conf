@@ -886,3 +886,67 @@ Verification: `tree-sitter parse` on a representative component (script +
 markup + style) produces a clean tree with the pinned revision; note that
 `vimtex`'s tex highlighter is untouched and tex files still bypass treesitter
 per the existing rule in `lua/plugins.lua`.
+
+## Markdown: heading keys, TOC sidebar and terminal preview (2026-11-18)
+
+- **Heading keys:** `<S-Down>`, `<S-Left>` and `<S-Right>` now also work in
+  normal mode. Down creates a same-level heading and enters insert mode,
+  ready for its title. On an empty line immediately following another empty
+  line, it replaces the cursor line instead of adding a line below. Bare
+  `###` headings count too; shifting preserves their bare form and keeps an
+  end-of-line cursor at the end. Existing insert/visual mappings remain.
+- **TOC sidebar:** `<leader>nt` opens a listed scratch buffer named
+  `toc:<filename>`, with parent-directory disambiguation when needed, instead
+  of vim-markdown's location list. It appears in the tabline and
+  `<leader>fb`; its statusline says `TOC:` and the filename, retaining the
+  label even when the name is truncated. `<CR>` jumps to the source heading;
+  `q` closes the sidebar. Entries are rebuilt on open/reopen and source save,
+  not on every edit; fenced code is skipped. The plugin's `:Toc`, `:Toch`
+  and `:Tocv` commands remain available.
+- **Startup:** `nvim file.md` opens the TOC automatically when headings exist,
+  leaving focus in the Markdown window. The sidebar autofits while reserving
+  at least 80 **text** columns in the source, excluding number/sign/fold
+  gutters; startup skips it if the terminal cannot fit that plus the minimum
+  20-column sidebar and separator. With the current four-column source
+  gutter, this needs at least 105 terminal columns.
+- **Exit:** closing the last non-TOC window/buffer quits Neovim when only TOC
+  windows remain. It uses ordinary `quitall`, not a forced quit, so unsaved
+  buffers are not discarded.
+- **Preview:** in a Zellij environment, `<leader>sP` renders the current
+  on-disk file with `mdcat --ansi <file> | less -R` in a new right-hand
+  Neovim terminal buffer, then returns focus to the source. It does not
+  create a Zellij pane/tab or launch zathura. Outside Zellij, the existing
+  zathura PDF-preview action is unchanged. `mdcat` and `less` must be on PATH;
+  `--ansi` preserves styling through the pipe.
+
+Implementation/testing notes:
+
+- The terminal needs `vnew`, not `vsplit`: a plain split displays the same
+  buffer twice, and `jobstart(..., {term=true})` would turn the source into
+  the terminal in both windows.
+- TOC statuslines use a buffer marker consumed by `lua/statusline.lua`,
+  without per-window option overrides. Correction to the earlier diagnostic:
+  `vim.o.statusline` reads the current window's effective value; it does
+  **not** demonstrate that setting `vim.wo[win].statusline` changes the
+  global default. Inspect `vim.go.statusline` or the API's global scope.
+- TOC buffers keep their creation-time names. Renaming an already named
+  buffer can leave an extra buffer holding its previous name.
+- `:q` can hide a source without unloading it, so the auto-exit rule watches
+  `QuitPre` as well as `BufUnload`. A `v:exiting` guard avoids recursive
+  `quitall` during teardown.
+- Normal-mode heading insertion queues `a` at the front of typeahead so the
+  next characters follow the prefix. Mode-sensitive `nvim -l` tests drive
+  complete key sequences rather than expecting insert mode to survive
+  between separate `feedkeys` calls.
+
+Verification: `tests/markdown_headings.lua` (20 checks),
+`tests/markdown_toc.lua` (24 checks), and the expanded
+`tests/startup_config.py` exercise actual mappings, startup at
+100/104/105/120 columns, focus, real auto-exit, preview buffer isolation and
+the unchanged non-Zellij command (preview subprocesses mocked). The startup
+test now exits nonzero on Lua assertion failures rather than letting a
+subsequent `qa!` hide them. A tmux capture with real `Space s P` keys and
+real mdcat/less confirmed a single terminal preview, unchanged/focused
+Markdown, an intact TOC, and filenames containing spaces and a quote.
+That preview check simulated `ZELLIJ=1`; it was **not** run inside real
+Zellij, so an in-session confirmation remains useful.

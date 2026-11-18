@@ -4,23 +4,102 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+# Markdown's lazy ftplugin reload silently unmaps two already-missing mappings.
 CHECK = r"""
-assert(vim.v.errmsg == "", vim.v.errmsg)
+assert(vim.v.errmsg == "" or (vim.bo.filetype == "markdown"
+  and vim.v.errmsg == "E31: No such mapping"), vim.v.errmsg)
 assert(vim.fn.exists(":AIPaste") == 2, "Advanced Paste setup missing")
 assert(vim.fn.exists(":MathPreview") == 2, "MathPreview setup missing")
 if vim.bo.filetype == "csv" then
   assert(vim.b.col ~= nil, "csv.vim ftplugin did not initialize b:col")
 end
+if vim.bo.filetype == "markdown" then
+  for _, mode in ipairs({"n", "i"}) do
+    for _, key in ipairs({"<S-Down>", "<S-Left>", "<S-Right>"}) do
+      assert(vim.fn.maparg(key, mode) ~= "", mode .. " mapping missing: " .. key)
+    end
+  end
+
+  local source = vim.api.nvim_get_current_buf()
+  local source_win = vim.api.nvim_get_current_win()
+  assert(vim.wait(2000, function()
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if vim.b[vim.api.nvim_win_get_buf(win)].markdown_toc then return true end
+    end
+    return false
+  end), "startup did not open the TOC")
+  assert(vim.api.nvim_get_current_win() == source_win, "startup TOC stole focus")
+  assert(vim.api.nvim_win_get_width(source_win)
+    - vim.fn.getwininfo(source_win)[1].textoff >= 80, "startup TOC is too wide")
+  local text = vim.api.nvim_buf_get_lines(source, 0, -1, false)
+  local file = vim.api.nvim_buf_get_name(source)
+  local scratch = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_win_set_buf(source_win, scratch)
+  vim.bo[scratch].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(scratch, 0, -1, false, {"## section", "", ""})
+  vim.api.nvim_win_set_cursor(source_win, {3, 0})
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(
+    "<S-Down>Title<Esc>", true, false, true), "mx", false)
+  assert(vim.deep_equal(vim.api.nvim_buf_get_lines(scratch, 0, -1, false),
+    {"## section", "", "## Title"}), "normal heading insertion changed spacing")
+  vim.api.nvim_win_set_buf(source_win, source)
+  vim.api.nvim_buf_delete(scratch, {force = true})
+
+  local preview = vim.fn.maparg(" sP", "n", false, true).callback
+  local jobstart, system, zellij = vim.fn.jobstart, vim.fn.system, vim.env.ZELLIJ
+  local preview_win, starts
+  vim.env.ZELLIJ = "1"
+  vim.fn.jobstart = function(argv, opts)
+    starts = (starts or 0) + 1
+    preview_win = vim.api.nvim_get_current_win()
+    assert(vim.api.nvim_get_current_buf() ~= source, "preview needs its own buffer")
+    assert(vim.api.nvim_buf_get_name(0) == "", "preview buffer must start empty")
+    assert(opts.term, "preview must run in a Neovim terminal")
+    assert(vim.deep_equal(argv, {
+      "sh", "-c", "mdcat --ansi " .. vim.fn.shellescape(file) .. " | less -R",
+    }), "unexpected preview command")
+    return 1
+  end
+  preview()
+  vim.fn.jobstart = jobstart
+  assert(starts == 1, "preview job did not start")
+  assert(vim.api.nvim_get_current_win() == source_win, "preview stole focus")
+  assert(vim.api.nvim_win_get_buf(source_win) == source, "source window changed buffer")
+  assert(vim.bo[source].buftype == "", "source became a terminal")
+  assert(vim.deep_equal(vim.api.nvim_buf_get_lines(source, 0, -1, false), text),
+    "preview changed the source text")
+  assert(vim.api.nvim_win_get_position(preview_win)[2]
+    > vim.api.nvim_win_get_position(source_win)[2], "preview must open to the right")
+  vim.api.nvim_win_close(preview_win, true)
+
+  vim.env.ZELLIJ = nil
+  local viewed = false
+  vim.fn.system = function(argv)
+    assert(vim.deep_equal(argv, {"zathura", "--fork", "/tmp/nvim-current-md.pdf"}),
+      "non-zellij preview changed")
+    viewed = true
+    return ""
+  end
+  preview()
+  vim.fn.system, vim.env.ZELLIJ = system, zellij
+  assert(viewed, "non-zellij preview did not use zathura")
+end
 local messages = vim.api.nvim_exec2("messages", {output=true}).output
 assert(not messages:find("CSV Syntax:", 1, true), messages)
+assert(not messages:find("Error in", 1, true), messages)
 """
+CHECK_COMMAND = (
+    "local ok, err = xpcall(function() " + CHECK.replace("\n", " ")
+    + " end, debug.traceback); if not ok then io.stderr:write(tostring(err)); vim.cmd('cquit') end"
+)
 
 for suffix in ("md", "tex", "csv"):
     result = subprocess.run(
         ["nvim", "--headless", "-u", str(ROOT / "init.lua"), "-i", "NONE", "-n",
          "--cmd", "let g:mathpreview_enabled = v:false",
+         "--cmd", "set columns=120",
          str(ROOT / "tests" / "fixtures" / f"startup.{suffix}"),
-         "+lua " + CHECK.replace("\n", " "), "+qa!"],
+         "+lua " + CHECK_COMMAND, "+qa!"],
         cwd=ROOT, text=True, capture_output=True, timeout=45,
     )
     assert result.returncode == 0, (
@@ -28,3 +107,25 @@ for suffix in ("md", "tex", "csv"):
     )
     assert "E5113" not in result.stderr, result.stderr
     print(f"startup_config: {suffix} passed")
+
+for columns in (100, 104, 105, 120):
+    quit_check = (
+        "vim.schedule(function() "
+        f"if #vim.api.nvim_list_wins() ~= {1 if columns < 105 else 2} "
+        "or vim.bo.filetype ~= 'markdown' "
+        "or (#vim.api.nvim_list_wins() == 2 and vim.api.nvim_win_get_width(0) "
+        "- vim.fn.getwininfo(vim.api.nvim_get_current_win())[1].textoff < 80) "
+        "then vim.cmd('cquit') "
+        "else vim.cmd('quit') end end)"
+    )
+    result = subprocess.run(
+        ["nvim", "--headless", "-u", str(ROOT / "init.lua"), "-i", "NONE", "-n",
+         "--cmd", "let g:mathpreview_enabled = v:false",
+         "--cmd", f"set columns={columns}",
+         str(ROOT / "tests" / "fixtures" / "startup.md"), "+lua " + quit_check],
+        cwd=ROOT, text=True, capture_output=True, timeout=15,
+    )
+    assert result.returncode == 0, (
+        f"markdown startup/quit at {columns} columns:\n{result.stdout}{result.stderr}"
+    )
+    print(f"startup_config: markdown startup/quit at {columns} columns passed")

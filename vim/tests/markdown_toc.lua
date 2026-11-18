@@ -1,0 +1,153 @@
+-- Markdown TOC sidebar tests (lua/markdown_toc.lua).
+-- Run from vim/: nvim --headless -u NONE -i NONE -n -l tests/markdown_toc.lua
+--
+-- Covers: TOC buffer creation/naming/listing, entry rendering (indentation,
+-- fenced-code skipping), <CR> jumping, statusline text, rebuild on save,
+-- open_auto width rules, and the only-TOC-windows auto-quit condition.
+local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
+vim.opt.runtimepath:prepend(root)
+local toc = require("markdown_toc")
+
+local passed, failed = 0, {}
+local function check(name, cond, extra)
+  if cond then
+    passed = passed + 1
+  else
+    failed[#failed + 1] = name .. (extra and (" | " .. tostring(extra)) or "")
+  end
+end
+
+local tmpdir = "/tmp/opencode/toc_tests"
+vim.fn.delete(tmpdir, "rf") -- leftovers from an aborted run
+vim.fn.mkdir(tmpdir, "p")
+vim.o.columns = 120 -- set BEFORE any window layout exists (no UI reflow headlessly)
+
+local function md_lines()
+  return {
+    "# Title",
+    "intro text",
+    "```lua",
+    "## not a heading (in fence)",
+    "```",
+    "## First",
+    "body",
+    "### Nested",
+    "deep",
+    "## Second",
+  }
+end
+
+-- buffer whose DISPLAY name (basename) starts with "toc:"
+local function find_toc_buffer()
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(b), ":t")
+    if name:match("^toc:") then return b end
+  end
+end
+
+-- -- basic open: buffer, name, listing, content, statusline -------------------
+vim.cmd("enew!")
+vim.bo.filetype = "markdown"
+vim.api.nvim_buf_set_lines(0, 0, -1, true, md_lines())
+vim.cmd("write " .. tmpdir .. "/doc.md")
+local mdwin = vim.api.nvim_get_current_win()
+local statusline_before = vim.go.statusline
+toc.open()
+
+local tb = find_toc_buffer()
+check("open: TOC buffer created", tb ~= nil)
+check("open: TOC buffer listed", tb and vim.bo[tb].buflisted)
+check("open: named after the source file",
+  tb and vim.fn.fnamemodify(vim.api.nvim_buf_get_name(tb), ":t") == "toc:doc.md",
+  tb and vim.api.nvim_buf_get_name(tb))
+local win = tb and vim.fn.bufwinid(tb)
+check("open: TOC window visible", win ~= nil and win ~= -1)
+check("open: global statusline unchanged", vim.go.statusline == statusline_before)
+if tb then
+  local content = vim.api.nvim_buf_get_lines(tb, 0, -1, false)
+  check("render: h1 unindented", content[1] == "Title", content[1])
+  check("render: h2 indented one step", content[2] == "  First", content[2])
+  check("render: h3 indented two steps", content[3] == "    Nested", content[3])
+  check("render: fenced-code heading skipped", #content == 4, tostring(#content))
+  check("render: last entry", content[4] == "  Second", content[4])
+  vim.api.nvim_set_current_win(win)
+  -- statusline.lua renders TOC info for windows showing a TOC buffer
+  local sl = require("statusline")
+  vim.g.statusline_winid = win
+  local format = sl.statusline()
+  local rendered = vim.api.nvim_eval_statusline(format, { winid = win, maxwidth = 80 }).str
+  vim.g.statusline_winid = nil
+  check("statusline: says TOC and the file",
+    rendered:match("TOC: toc:doc%.md") ~= nil, rendered)
+  local narrow = vim.api.nvim_eval_statusline(format, { winid = win, maxwidth = 12 }).str
+  check("statusline: TOC label survives truncation", narrow:match("^ TOC: ") ~= nil, narrow)
+end
+
+-- -- <CR> jumps to the heading in the markdown buffer -------------------------
+-- navigate: jump to entry 3 ("Nested", source line 8)
+if tb and win and win ~= -1 then
+  vim.api.nvim_set_current_win(win)
+  vim.api.nvim_win_set_cursor(win, { 3, 0 })
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "mx", false)
+  vim.wait(1000, function() return vim.api.nvim_get_current_win() == mdwin end)
+  local cur = vim.api.nvim_win_get_cursor(0)
+  check("jump: focus moves to the markdown window",
+    vim.api.nvim_win_get_buf(0) == vim.fn.bufnr(tmpdir .. "/doc.md"))
+  check("jump: lands on the heading line", cur[1] == 8, tostring(cur[1]))
+  check("jump: TOC window still open", vim.fn.bufwinid(tb) ~= -1)
+end
+
+-- -- rebuild on save ----------------------------------------------------------
+if tb then
+  local md_buf = vim.fn.bufnr(tmpdir .. "/doc.md")
+  vim.api.nvim_buf_set_lines(md_buf, -1, -1, true, { "## Appended" })
+  vim.api.nvim_buf_call(md_buf, function() vim.cmd("silent write") end)
+  local content = vim.api.nvim_buf_get_lines(tb, 0, -1, false)
+  check("refresh: TOC rebuilt on BufWritePost", content[5] == "  Appended",
+    table.concat(content, "|"))
+  check("refresh: window refit", vim.api.nvim_win_get_width(
+    vim.fn.bufwinid(tb)) >= vim.fn.strdisplaywidth("    Nested") + 3)
+end
+
+-- -- open_auto width rules -----------------------------------------------------
+-- a second markdown file for the auto tests
+vim.cmd("enew!")
+vim.bo.filetype = "markdown"
+vim.api.nvim_buf_set_lines(0, 0, -1, true, md_lines())
+vim.cmd("write " .. tmpdir .. "/doc2.md")
+vim.cmd("edit " .. tmpdir .. "/doc2.md")
+vim.cmd("only") -- close everything except the markdown window
+
+vim.o.columns = 70 -- too small even for the minimum TOC
+toc.open_auto()
+check("auto: skipped on a narrow terminal", #vim.api.nvim_list_wins() == 1
+  and find_toc_buffer() == nil)
+
+vim.o.columns = 120 -- fits: minimum TOC (20) + 80 text + gutter
+toc.open_auto()
+local tb2 = find_toc_buffer()
+check("auto: opened at 120 columns", tb2 ~= nil
+  and vim.fn.bufwinid(tb2) ~= -1
+  and vim.fn.fnamemodify(vim.api.nvim_buf_get_name(tb2), ":t") == "toc:doc2.md",
+  tb2 and vim.api.nvim_buf_get_name(tb2))
+check("auto: cursor returned to the markdown buffer",
+  vim.bo[vim.api.nvim_win_get_buf(0)].filetype == "markdown")
+local md_win = vim.api.nvim_get_current_win()
+check("auto: markdown window keeps >= 80 text columns",
+  vim.api.nvim_win_get_width(md_win) - vim.fn.getwininfo(md_win)[1].textoff >= 80,
+  tostring(md_win ~= -1 and vim.api.nvim_win_get_width(md_win)))
+
+-- -- only-toc-windows condition ------------------------------------------------
+-- every window shows a TOC -> true
+vim.api.nvim_set_current_win(md_win)
+vim.cmd("close") -- close the markdown window; TOC2 remains
+check("quit-rule: single TOC window left", toc._only_toc_windows() == true)
+-- a plain window alongside -> false
+vim.cmd("vnew") -- new window with an empty, non-TOC buffer
+check("quit-rule: normal buffer present", toc._only_toc_windows() == false)
+vim.cmd("close")
+check("quit-rule: back to only the TOC", toc._only_toc_windows() == true)
+
+io.write(("markdown_toc: %d passed, %d failed\n"):format(passed, #failed))
+for _, f in ipairs(failed) do io.write("  FAIL " .. f .. "\n") end
+if #failed > 0 then os.exit(1) end

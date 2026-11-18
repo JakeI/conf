@@ -5,6 +5,9 @@
 --   M.paste_path(as_link)     "paste path from clipboard.md" (as_link=false)
 --                             "paste path from clipboard as link.md" (as_link=true)
 --   M.insert_heading_below()  "templater_insert_heading_of_same_level_as_above.md"
+--                             (on an empty line that follows an empty line the
+--                             heading replaces that line instead of adding a
+--                             new break below it)
 --   M.shift_heading(delta)    promote (delta=-1) / demote (delta=+1) the
 --                             nearest heading at or above the cursor
 --   M.shift_visual(delta)     promote/demote every heading in the selection
@@ -18,9 +21,11 @@ local function notify(msg)
   vim.notify("Markdown: " .. msg, vim.log.levels.WARN)
 end
 
--- level of an ATX heading line ("## " -> 2), nil if the line is no heading
+-- level of an ATX heading line ("## " -> 2), nil if the line is no heading.
+-- A bare hash run with no space/text ("###", e.g. while typing a new title)
+-- also counts as a heading so that shifting works immediately.
 local function heading_level(text)
-  local hashes = text:match("^(#+)%s")
+  local hashes = text:match("^(#+)%s") or text:match("^(#+)$")
   return hashes and #hashes or nil
 end
 
@@ -162,19 +167,41 @@ end
 -- ---------------------------------------------------------------------------
 -- headings
 -- ---------------------------------------------------------------------------
+-- cursor onto the first free text byte of the new heading and keep typing
+local function place_cursor_for_typing(row, prefix)
+  if vim.fn.mode():sub(1, 1) == "i" then
+    vim.api.nvim_win_set_cursor(0, { row, #prefix }) -- valid EOL insert position
+    return
+  end
+  -- normal mode: cursor onto the last real byte, then "insert after" it.
+  -- Without 'virtualedit' win_set_cursor would clamp there anyway; with it
+  -- (this config sets all) an unclamped column past EOL lingers as virtual
+  -- space and the following "a" pads the heading with an extra blank.
+  vim.api.nvim_win_set_cursor(0, { row, math.max(0, #prefix - 1) })
+  -- queued with the "i" flag (front of typeahead, no execution) so it runs
+  -- before anything else pending, in every context (maps, tests, scripts)
+  vim.api.nvim_feedkeys("a", "in", false)
+end
+
 -- template: insert a heading of the same level as the one at/above the
 -- cursor line, below the cursor line, cursor on the new heading text
 function M.insert_heading_below()
-  local above = heading_above(vim.fn.line("."))
+  local lnum = vim.fn.line(".")
+  local above = heading_above(lnum)
   local level = above and heading_level(vim.fn.getline(above)) or 1
   local prefix = ("#"):rep(level) .. " "
-  local row = vim.fn.line(".") + 1
-  vim.api.nvim_buf_set_lines(0, row - 1, row - 1, true, { prefix })
-  vim.api.nvim_win_set_cursor(0, { row, #prefix })
-  if vim.fn.mode():sub(1, 1) ~= "i" then
-    -- invoked from normal mode (e.g. tests/commands): enter insert now
-    vim.api.nvim_feedkeys("i", "nx", false)
+  -- cursor on an empty line that itself follows an empty line: put the
+  -- heading on this line instead of stacking a third blank/heading line
+  local cur = (vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, true)[1] or "")
+  if cur == "" and lnum > 1
+      and (vim.api.nvim_buf_get_lines(0, lnum - 2, lnum - 1, true)[1] or "") == "" then
+    vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, true, { prefix })
+    place_cursor_for_typing(lnum, prefix)
+    return
   end
+  local row = lnum + 1
+  vim.api.nvim_buf_set_lines(0, row - 1, row - 1, true, { prefix })
+  place_cursor_for_typing(row, prefix)
 end
 
 -- promote (delta=-1) or demote (delta=+1) the nearest heading at or above the
@@ -196,7 +223,16 @@ function M.shift_heading(delta)
   if lnum == cursor[1] then
     -- keep the cursor on the same text byte; cursors inside the hash run or
     -- separator stay in their column (clamped to the shortened/lengthened line)
-    local col = cursor[2] >= heading_text_col(text) and cursor[2] + delta or cursor[2]
+    local col
+    if vim.fn.mode():sub(1, 1) == "i" then
+      -- insert mode: an end-of-line cursor (col == #text) moves with the line
+      col = cursor[2] >= heading_text_col(text) and cursor[2] + delta or cursor[2]
+    elseif cursor[2] >= #text - 1 then
+      -- normal mode: a cursor at end of line stays at end of line
+      col = math.max(0, #new_text - 1)
+    else
+      col = cursor[2] >= heading_text_col(text) and cursor[2] + delta or cursor[2]
+    end
     vim.api.nvim_win_set_cursor(0, { lnum, math.max(0, math.min(col, #new_text)) })
   end
 end

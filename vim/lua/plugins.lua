@@ -301,7 +301,8 @@ return {
     dependencies = { "godlygeek/tabular" },
     config = function()
       filetype_maps("Markdown", { "markdown" }, {
-        { "<leader>nt", "<Cmd>Toc<CR>", "open markdown TOC in vsplit" },
+        { "<leader>nt", function() require("markdown_toc").open() end,
+          "open markdown TOC sidebar (vsplit)" },
         { "<leader>nT", "<Cmd>InsertToc 6<CR>", "write markdown TOC until h6 into buffer" },
         { "<leader>e<", "<Cmd>HeaderDecrease<CR>", "decrease markdown header" },
         { "<leader>e>", "<Cmd>HeaderIncrease<CR>", "increase markdown header" },
@@ -311,13 +312,13 @@ return {
           "paste path from clipboard as <path>", { "n", "x" } },
         { "<leader>nP", function() require("markdown").paste_path(true) end,
           "paste path from clipboard as markdown [link](<path>)", { "n", "x" } },
-        -- Obsidian parity: heading level keys
+        -- Obsidian parity: heading level keys (normal + insert)
         { "<S-Down>", function() require("markdown").insert_heading_below() end,
-          "insert heading of same level as above", "i" },
+          "insert heading of same level as above", { "n", "i" } },
         { "<S-Left>", function() require("markdown").shift_heading(-1) end,
-          "promote heading (fewer #)", "i" },
+          "promote heading (fewer #)", { "n", "i" } },
         { "<S-Right>", function() require("markdown").shift_heading(1) end,
-          "demote heading (more #)", "i" },
+          "demote heading (more #)", { "n", "i" } },
         { "<S-Left>", function() require("markdown").shift_visual(-1) end,
           "promote headings in selection (fewer #)", "x" },
         { "<S-Right>", function() require("markdown").shift_visual(1) end,

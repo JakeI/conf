@@ -13,6 +13,8 @@ SUITES = (
     "mathpreview_speed.lua",
     "web_smoke.lua",
     "aipaste_output.lua",
+    "markdown_headings.lua",
+    "markdown_toc.lua",
     "proofreading_prompt.py",
     "kitty_parser_unit.py",
     "startup_config.py",
