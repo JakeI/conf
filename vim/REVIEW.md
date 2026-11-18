@@ -920,7 +920,11 @@ per the existing rule in `lua/plugins.lua`.
   (like `<leader>nn`'s netrw sidebar) with **no line numbers**. It opens for
   every markdown buffer, including files without headings — the buffer then
   shows the hint `(no headings found)` and refills as soon as a heading
-  appears. The startup auto-open no longer requires headings either.
+  appears. The startup auto-open no longer requires headings either. The
+  sidebar's initial width autofits to the longest entry but is **capped at a
+  third of the terminal width** (and at the 80-text-column reserve below), so
+  long headings cannot open a huge sidebar; resize the window manually to go
+  wider — a later refit only re-applies the fit when the TOC content changes.
 - **Live TOC updates (no save needed):** the source buffer is attached with
   `nvim_buf_attach` (`on_lines`/`on_reload` — covers typing, undo, API edits);
   each change restarts a per-TOC debounce timer (`vim.g.markdown_toc_debounce`
@@ -934,7 +938,7 @@ per the existing rule in `lua/plugins.lua`.
   updating live, just batched.
 - **Startup:** `nvim file.md` opens the TOC automatically (hint line for
   files without headings), leaving focus in the Markdown window. The sidebar
-  autofits while reserving
+  autofits (at most a third of the terminal) while reserving
   at least 80 **text** columns in the source, excluding number/sign/fold
   gutters; startup skips it if the terminal cannot fit that plus the minimum
   20-column sidebar and separator. With the current four-column source
@@ -990,16 +994,19 @@ EOL cursors, double-empty rule, blank-line paragraph separator incl.
 insert mode, closed-fold insert after the section with separator reuse and
 never touching hidden blanks, recursive fold shifting with per-heading
 clamp, open-fold behaviour, virtualedit) and `tests/markdown_toc.lua`
-(38 checks — creation/naming, rendering, jumping, statusline incl.
+(41 checks — creation/naming, rendering, jumping, statusline incl.
 truncation, live updates from API edits incl. debounce window and
 rapid-edit coalescing, hint on heading removal, empty-file auto-open,
-25,000-line batched scans that yield to the event loop, stale-scan
+initial width capped at a third of the terminal (with refit shrinking
+back), 25,000-line batched scans that yield to the event loop, stale-scan
 cancellation, only-TOC-windows quit rule). The real-config suite
 `tests/startup_config.py` gained: real `S-Right/S-Left/S-Down` on a
 closed vim-markdown `expr` fold (recursive shift, insert after the
 section, fold stays closed), left-side/no-line-number checks, preview
 focus assertions (focus in the preview terminal), empty/heading-less/new
-markdown startup, and the 100/104/105/120-column startup widths. Two tmux
+markdown startup, and the 100/104/105/120/200-column startup widths
+(the 200-column case also asserts the TOC is at most a third of the
+terminal). Two tmux
 captures with real paced keys confirmed: the live TOC updating while
 typing an unsaved heading (with rapid API edits coalescing to one final
 snapshot and a full rewrite republishing), and the preview taking focus

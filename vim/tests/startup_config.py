@@ -139,7 +139,7 @@ for suffix in ("md", "tex", "csv"):
     assert "E5113" not in result.stderr, result.stderr
     print(f"startup_config: {suffix} passed")
 
-for columns in (100, 104, 105, 120):
+for columns in (100, 104, 105, 120, 200):
     quit_check = (
         "vim.schedule(function() "
         f"if #vim.api.nvim_list_wins() ~= {1 if columns < 105 else 2} "
@@ -149,6 +149,17 @@ for columns in (100, 104, 105, 120):
         "then vim.cmd('cquit') "
         "else vim.cmd('quit') end end)"
     )
+    # from 127 columns on the 80-text-column cap stops binding, so the TOC
+    # width cap (a third of the terminal) needs its own assertion up there
+    if columns >= 127:
+        quit_check = quit_check.replace(
+            "then vim.cmd('cquit') ",
+            "or (function() for _, w in ipairs(vim.api.nvim_list_wins()) do "
+            "if vim.b[vim.api.nvim_win_get_buf(w)].markdown_toc "
+            f"and vim.api.nvim_win_get_width(w) > math.floor({columns} * 1 / 3) "
+            "then return true end end return false end)() "
+            "then vim.cmd('cquit') ",
+        )
     result = subprocess.run(
         ["nvim", "--headless", "-u", str(ROOT / "init.lua"), "-i", "NONE", "-n",
          "--cmd", "let g:mathpreview_enabled = v:false",

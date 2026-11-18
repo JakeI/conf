@@ -3,7 +3,8 @@
 --
 -- Covers: TOC buffer creation/naming/listing, entry rendering (indentation,
 -- fenced-code skipping), <CR> jumping, statusline text, live updates, large
--- scans/cancellation, open_auto width rules, and the only-TOC-windows quit rule.
+-- scans/cancellation, open_auto width rules, the initial-width cap (a third
+-- of the terminal), and the only-TOC-windows quit rule.
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 vim.opt.runtimepath:prepend(root)
 local toc = require("markdown_toc")
@@ -170,6 +171,29 @@ local md_win = vim.api.nvim_get_current_win()
 check("auto: markdown window keeps >= 80 text columns",
   vim.api.nvim_win_get_width(md_win) - vim.fn.getwininfo(md_win)[1].textoff >= 80,
   tostring(md_win ~= -1 and vim.api.nvim_win_get_width(md_win)))
+
+-- A very long heading must not open a huge sidebar: the initial width is
+-- capped at a third of the terminal (resize manually to go wider).
+vim.o.columns = 200
+vim.cmd("only")
+vim.api.nvim_win_set_width(md_win, vim.o.columns) -- vsplit would halve it otherwise
+vim.api.nvim_buf_set_lines(0, -1, -1, true, { "## " .. ("x"):rep(160) })
+toc.open_auto()
+local tb3 = find_toc_buffer()
+local third = math.floor(200 * 1 / 3)
+check("cap: long heading opens within a third of the terminal", tb3 ~= nil
+  and vim.api.nvim_win_get_width(vim.fn.bufwinid(tb3)) <= third,
+  tb3 and tostring(vim.api.nvim_win_get_width(vim.fn.bufwinid(tb3))))
+check("cap: source still keeps >= 80 text columns",
+  vim.api.nvim_win_get_width(md_win) - vim.fn.getwininfo(md_win)[1].textoff >= 80)
+-- and a live republish shrinks back under the cap when the entry goes away
+vim.api.nvim_buf_set_lines(0, -2, -1, true, { "## short tail" })
+check("cap: refit shrinks when the long entry goes", vim.wait(2000, function()
+  local w = vim.fn.bufwinid(tb3)
+  return w ~= -1 and vim.api.nvim_buf_get_lines(tb3, -2, -1, false)[1] == "  short tail"
+    and vim.api.nvim_win_get_width(w) < third
+end))
+tb2 = tb3 -- the following large-file tests use the live TOC of this source
 
 -- More than 20,000 lines still update live, with fence state across batches.
 local source = vim.api.nvim_get_current_buf()

@@ -19,6 +19,7 @@ local M = {}
 
 local MIN_WIDTH = 20   -- never narrower than this
 local KEEP_TEXT = 80   -- text columns, excluding the number/sign/fold gutters
+local MAX_RATIO = 1 / 3 -- initial width at most this fraction of the terminal
 local SCAN_LINES = 500 -- maximum source lines scanned in one event-loop turn
 
 -- TOC buffer -> source, rendered lines/line numbers, debounce timer and scan generation
@@ -96,10 +97,13 @@ local function source_gutter(source)
   return win and vim.fn.getwininfo(win)[1].textoff or 0
 end
 
+-- Autofit to the longest entry, but never wider than a third of the terminal:
+-- long headings must not open a huge sidebar (resize manually to go wider).
 local function fit_width(width, source, win)
   local want = width + vim.fn.getwininfo(win)[1].textoff + 1
-  local cap = math.max(0, vim.o.columns - KEEP_TEXT - source_gutter(source) - 1)
-  return math.max(MIN_WIDTH, math.min(want, cap))
+  local keep = math.max(0, vim.o.columns - KEEP_TEXT - source_gutter(source) - 1)
+  local third = math.max(0, math.floor(vim.o.columns * MAX_RATIO))
+  return math.max(MIN_WIDTH, math.min(want, keep, third))
 end
 
 -- focus the TOC cursor on the entry of the heading at/above the source cursor
@@ -326,7 +330,7 @@ function M.open(focus_source)
   watch_source(toc)
 
   -- open (or focus) the window: LEFT-hand vsplit (like <leader>nn's netrw
-  -- sidebar), autofit width, no line numbers
+  -- sidebar), autofit width (capped at a third of the terminal), no numbers
   local win = window_showing(toc)
   if not win then
     vim.cmd("topleft vsplit")
