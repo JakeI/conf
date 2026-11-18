@@ -120,7 +120,8 @@ leader scheme:
 - **minimap.vim**, **indentLine**, **vim-cursorword**, **vimade**, **SimpleSmoothScroll**,
   **folddigest.vim**, **tagbar**, **calendar.vim** (both itchyny & mattn), **catppuccin**,
   **space-vim-theme** — removed; `colors/atom.vim` stays as colorscheme.
-  (tagbar: `<leader>nB`/`<leader>nb` now unbound — treesitter symbols via LSP if wanted.)
+  (tagbar: `<leader>nB`/`<leader>nb` were unbound until 2026-11-18, when
+  **aerial.nvim** took over the symbol outline on the same keys — see below.)
 
 ## Other removed integrations
 - **firenvim** — browser/editor bridge, no longer part of this setup.
@@ -157,8 +158,8 @@ navigation, `<A-n/p>`/`<A-N/P>` tabs & buffers, `<A-J/K/H/L>` line/char move, re
 |---|---|---|
 | `<leader>fl` | fzf `:Lines` (open buffers) | Telescope live_grep (project-wide) |
 | `<leader>fL` | — | lines in current buffer (new) |
-| `<leader>nB` | `:TagbarToggle` | unbound (tagbar removed) |
-| `<leader>nb` | `:TagbarOpen j` | unbound |
+| `<leader>nB` | `:TagbarToggle` | aerial symbol outline toggle (cursor stays) |
+| `<leader>nb` | `:TagbarOpen j` | aerial symbol outline open + jump |
 | `<leader>nj` | echo b:terminal_job_id | unbound (floaterm gone) |
 | `<leader>fx` | vimtex fzf `ctli` picker | unbound (vimtex has richer `<leader>x*` maps) |
 | `<leader>gF` | `:GitGutterFold` | unbound (gitgutter removed) |
@@ -946,6 +947,18 @@ per the existing rule in `lua/plugins.lua`.
 - **Exit:** closing the last non-TOC window/buffer quits Neovim when only TOC
   windows remain. It uses ordinary `quitall`, not a forced quit, so unsaved
   buffers are not discarded.
+- **Symbol outline (tagbar replacement):** **aerial.nvim** now provides the
+  tagbar functionality for all file types, on the old keys — `<leader>nB`
+  toggles the outline with the cursor staying in the source (old
+  `:TagbarToggle`), `<leader>nb` opens it and jumps into the window (old
+  `:TagbarOpen j`). It opens on the **right** and its width is capped at a
+  third of the terminal, like the TOC sidebar. Symbols come from treesitter
+  (everything with a parser: Python, Lua, C, Rust, …) or LSP when running.
+  Inside the outline, aerial's defaults match the TOC habits: `<CR>` jumps
+  to the symbol, `q` closes, `h/l`/`zo/zc` fold the tree, `{`/`}` and
+  `[`[`/`]`]` navigate. The plugin is lazy-loaded on those keys or its
+  `:Aerial*` commands. Note aerial's bang is inverted vs tagbar:
+  `:AerialToggle!` keeps the cursor, plain `:AerialToggle` jumps.
 - **Preview:** in a Zellij environment, `<leader>sP` renders the current
   on-disk file with `mdcat --ansi <file> | less -R` in a new right-hand
   Neovim terminal buffer and **moves focus into it** (terminal insert mode,
@@ -1006,7 +1019,11 @@ section, fold stays closed), left-side/no-line-number checks, preview
 focus assertions (focus in the preview terminal), empty/heading-less/new
 markdown startup, and the 100/104/105/120/200-column startup widths
 (the 200-column case also asserts the TOC is at most a third of the
-terminal). Two tmux
+terminal). A dedicated real-config block drives the actual
+`<leader>nB`/`<leader>nb` keys on a Python fixture: the outline opens on
+the right with treesitter symbols, stays within a third of the terminal,
+`<leader>nB` keeps and closes without stealing focus, and `<leader>nb`
+jumps into the outline. Two tmux
 captures with real paced keys confirmed: the live TOC updating while
 typing an unsaved heading (with rapid API edits coalescing to one final
 snapshot and a full rewrite republishing), and the preview taking focus

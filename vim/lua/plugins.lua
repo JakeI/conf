@@ -460,6 +460,34 @@ return {
   },
 
   ---------------------------------------------------------------------------
+  -- symbol outline: aerial (replaces tagbar, same <leader>nB/<leader>nb keys)
+  -- symbols come from treesitter (parsers in ~/.local/share/nvim/site/parser)
+  -- or LSP when running
+  ---------------------------------------------------------------------------
+  {
+    "stevearc/aerial.nvim",
+    dependencies = { "nvim-treesitter/nvim-treesitter" },
+    cmd = { "AerialOpen", "AerialClose", "AerialToggle", "AerialInfo" },
+    keys = {
+      -- aerial's bang is inverted vs tagbar: `!` keeps the cursor here
+      { "<leader>nB", "<Cmd>AerialToggle!<CR>", desc = "toggle symbol outline sidebar (tagbar)" },
+      { "<leader>nb", "<Cmd>AerialToggle<CR>", desc = "open/jump to symbol outline sidebar (tagbar)" },
+    },
+    opts = {
+      -- treesitter covers everything with a parser; LSP adds richer symbols
+      backends = { "treesitter", "lsp" },
+      layout = {
+        -- tagbar lived on the right; never wider than a third of the
+        -- terminal (same rule as the markdown TOC sidebar)
+        default_direction = "prefer_right",
+        max_width = 0.33,
+      },
+      -- the outline window's defaults match the TOC sidebar's habits:
+      -- <CR> jumps to the symbol, q closes
+    },
+  },
+
+  ---------------------------------------------------------------------------
   -- search & replace across the project (same keys as before)
   ---------------------------------------------------------------------------
   {

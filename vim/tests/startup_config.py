@@ -11,6 +11,8 @@ assert(vim.v.errmsg == "" or (vim.bo.filetype == "markdown"
   and vim.v.errmsg == "E31: No such mapping"), vim.v.errmsg)
 assert(vim.fn.exists(":AIPaste") == 2, "Advanced Paste setup missing")
 assert(vim.fn.exists(":MathPreview") == 2, "MathPreview setup missing")
+assert(vim.fn.maparg("<leader>nB", "n") ~= "", "aerial toggle mapping missing")
+assert(vim.fn.maparg("<leader>nb", "n") ~= "", "aerial open/jump mapping missing")
 if vim.bo.filetype == "csv" then
   assert(vim.b.col ~= nil, "csv.vim ftplugin did not initialize b:col")
 end
@@ -206,3 +208,76 @@ with tempfile.TemporaryDirectory(prefix="markdown-startup-", dir="/tmp/opencode"
             f"{name} markdown startup:\n{result.stdout}{result.stderr}"
         )
         print(f"startup_config: {name} markdown TOC passed")
+
+# aerial (tagbar replacement): opens on demand with treesitter symbols, on the
+# right, never wider than a third of the terminal; plain toggle keeps focus
+# and a second toggle closes it.
+# No "--" comments inside AERIAL_CHECK: the runner collapses newlines, so a
+# Lua line comment would swallow the whole script.
+AERIAL_CHECK = r"""
+vim.schedule(function()
+  local ok, err = xpcall(function()
+    assert(vim.bo.filetype == "python", "fixture not detected as python")
+    local source_win = vim.api.nvim_get_current_win()
+    local function press(lhs)
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(lhs, true, false, true), "mx", false)
+    end
+    local leader = vim.g.mapleader or "\\"
+    local function aerial_win()
+      for _, win in ipairs(vim.api.nvim_list_wins()) do
+        if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "aerial" then return win end
+      end
+      return nil
+    end
+    press(leader .. "nB")
+    assert(vim.wait(3000, function()
+      local win = aerial_win()
+      return win ~= nil
+        and vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(win)) > 1
+    end), "aerial window did not open with symbols")
+    assert(vim.api.nvim_get_current_win() == source_win,
+      "leader nB toggle stole focus")
+    assert(aerial_win() ~= nil
+      and vim.api.nvim_win_get_position(aerial_win())[2]
+        > vim.api.nvim_win_get_position(source_win)[2], "aerial must open to the right")
+    assert(vim.api.nvim_win_get_width(aerial_win()) <= math.floor(vim.o.columns * 1 / 3),
+      "aerial is wider than a third of the terminal: "
+        .. vim.api.nvim_win_get_width(aerial_win()))
+    local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(aerial_win()), 0, -1, false)
+    local found_symbols = false
+    for _, l in ipairs(lines) do
+      if l:find("Container", 1, true) then found_symbols = true end
+    end
+    assert(found_symbols and #lines >= 4, "treesitter symbols missing: "
+      .. table.concat(lines, "|"))
+    press(leader .. "nB")
+    assert(vim.wait(2000, function() return aerial_win() == nil end),
+      "second nB toggle did not close aerial")
+    press(leader .. "nb")
+    assert(vim.wait(3000, function() return aerial_win() ~= nil end),
+      "leader nb did not open aerial")
+    assert(vim.api.nvim_get_current_win() == aerial_win(),
+      "leader nb did not move the cursor into the outline")
+    vim.cmd("qa!")
+  end, debug.traceback)
+  if not ok then io.stderr:write(tostring(err)); vim.cmd("cquit") end
+end)
+"""
+with tempfile.TemporaryDirectory(prefix="aerial-startup-", dir="/tmp/opencode") as tmp:
+    path = Path(tmp) / "symbols.py"
+    path.write_text(
+        "def top_level():\n    pass\n\n\n"
+        "class Container:\n    def method(self):\n        pass\n\n\n"
+        "def other():\n    pass\n"
+    )
+    result = subprocess.run(
+        ["nvim", "--headless", "-u", str(ROOT / "init.lua"), "-i", "NONE", "-n",
+         "--cmd", "let g:mathpreview_enabled = v:false",
+         "--cmd", "set columns=120", str(path),
+         "+lua " + AERIAL_CHECK.replace("\n", " ")],
+        cwd=ROOT, text=True, capture_output=True, timeout=45,
+    )
+    assert result.returncode == 0, (
+        f"aerial startup:\n{result.stdout}{result.stderr}"
+    )
+    print("startup_config: aerial outline passed")
