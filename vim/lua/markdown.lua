@@ -6,13 +6,15 @@
 --                             "paste path from clipboard as link.md" (as_link=true)
 --   M.insert_heading_below()  "templater_insert_heading_of_same_level_as_above.md"
 --                             (on an empty line that follows an empty line the
---                             heading replaces that line instead of adding a
---                             new break below it)
+--                             heading replaces that line; after a text line one
+--                             blank line separates paragraph and heading; a
+--                             closed fold inserts below its whole section)
 --   M.shift_heading(delta)    promote (delta=-1) / demote (delta=+1) the
---                             nearest heading at or above the cursor
+--                             nearest heading at or above the cursor; on a
+--                             closed fold every heading inside the fold shifts
 --   M.shift_visual(delta)     promote/demote every heading in the selection
 --
--- Heading syntax: ATX only (`^#+%s`), levels clamped to 1..6.
+-- Heading syntax: ATX only (including bare hash runs), levels clamped to 1..6.
 local M = {}
 
 local MAX_LEVEL = 6
@@ -190,22 +192,57 @@ function M.insert_heading_below()
   local above = heading_above(lnum)
   local level = above and heading_level(vim.fn.getline(above)) or 1
   local prefix = ("#"):rep(level) .. " "
-  -- cursor on an empty line that itself follows an empty line: put the
-  -- heading on this line instead of stacking a third blank/heading line
-  local cur = (vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, true)[1] or "")
-  if cur == "" and lnum > 1
-      and (vim.api.nvim_buf_get_lines(0, lnum - 2, lnum - 1, true)[1] or "") == "" then
-    vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, true, { prefix })
-    place_cursor_for_typing(lnum, prefix)
-    return
+  -- a closed fold swallows the heading's whole section: insert after the
+  -- fold (an open fold behaves like plain text)
+  local fold_end = vim.fn.foldclosedend(lnum)
+  local target = fold_end > 0 and fold_end or lnum
+  local cur = vim.fn.getline(target)
+  if fold_end < 0 and cur == "" and target > 1 and vim.fn.getline(target - 1) == "" then
+    -- Only replace the cursor line, never a blank line hidden inside a fold.
+    vim.api.nvim_buf_set_lines(0, target - 1, target, true, { prefix })
+    place_cursor_for_typing(target, prefix)
+  elseif cur == "" or heading_level(cur) then
+    -- Empty lines and open headings keep their original insertion behaviour.
+    vim.api.nvim_buf_set_lines(0, target, target, true, { prefix })
+    place_cursor_for_typing(target + 1, prefix)
+  elseif target < vim.api.nvim_buf_line_count(0) and vim.fn.getline(target + 1) == "" then
+    -- Reuse an existing paragraph separator.
+    vim.api.nvim_buf_set_lines(0, target + 1, target + 1, true, { prefix })
+    place_cursor_for_typing(target + 2, prefix)
+  else
+    vim.api.nvim_buf_set_lines(0, target, target, true, { "", prefix })
+    place_cursor_for_typing(target + 2, prefix)
   end
-  local row = lnum + 1
-  vim.api.nvim_buf_set_lines(0, row - 1, row - 1, true, { prefix })
-  place_cursor_for_typing(row, prefix)
+end
+
+-- keep the cursor on the same text byte; cursors inside the hash run or
+-- separator stay in their column (clamped to the shortened/lengthened line)
+local function keep_cursor(cursor, lnum, text, new_text, delta)
+  local col
+  if vim.fn.mode():sub(1, 1) == "i" then
+    -- insert mode: an end-of-line cursor (col == #text) moves with the line
+    col = cursor[2] >= heading_text_col(text) and cursor[2] + delta or cursor[2]
+  elseif cursor[2] >= #text - 1 then
+    -- normal mode: a cursor at end of line stays at end of line
+    col = math.max(0, #new_text - 1)
+  else
+    col = cursor[2] >= heading_text_col(text) and cursor[2] + delta or cursor[2]
+  end
+  vim.api.nvim_win_set_cursor(0, { lnum, math.max(0, math.min(col, #new_text)) })
+end
+
+local function shift_line(lnum, delta)
+  local text = vim.fn.getline(lnum)
+  local level = heading_level(text)
+  if not level or level + delta < 1 or level + delta > MAX_LEVEL then return end
+  vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, true,
+    { ("#"):rep(level + delta) .. text:sub(level + 1) })
 end
 
 -- promote (delta=-1) or demote (delta=+1) the nearest heading at or above the
--- cursor line; clamped at levels 1..6; silent no-op outside any heading
+-- cursor line; clamped at levels 1..6; silent no-op outside any heading.
+-- On a closed fold the whole folded section shifts, like selecting it in
+-- visual mode and using the same key.
 function M.shift_heading(delta)
   local cursor = vim.api.nvim_win_get_cursor(0)
   local lnum = heading_above(vim.fn.line("."))
@@ -213,27 +250,17 @@ function M.shift_heading(delta)
     return
   end
   local text = vim.fn.getline(lnum)
-  local level = heading_level(text)
-  local new_level = level + delta
-  if new_level < 1 or new_level > MAX_LEVEL then
-    return
-  end
-  local new_text = ("#"):rep(new_level) .. text:sub(level + 1)
-  vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, true, { new_text })
-  if lnum == cursor[1] then
-    -- keep the cursor on the same text byte; cursors inside the hash run or
-    -- separator stay in their column (clamped to the shortened/lengthened line)
-    local col
-    if vim.fn.mode():sub(1, 1) == "i" then
-      -- insert mode: an end-of-line cursor (col == #text) moves with the line
-      col = cursor[2] >= heading_text_col(text) and cursor[2] + delta or cursor[2]
-    elseif cursor[2] >= #text - 1 then
-      -- normal mode: a cursor at end of line stays at end of line
-      col = math.max(0, #new_text - 1)
-    else
-      col = cursor[2] >= heading_text_col(text) and cursor[2] + delta or cursor[2]
+  local fold_start = vim.fn.foldclosed(cursor[1])
+  if fold_start > 0 then
+    for i = fold_start, vim.fn.foldclosedend(fold_start) do
+      shift_line(i, delta)
     end
-    vim.api.nvim_win_set_cursor(0, { lnum, math.max(0, math.min(col, #new_text)) })
+  else
+    shift_line(lnum, delta)
+  end
+  local new_text = vim.fn.getline(lnum)
+  if lnum == cursor[1] and new_text ~= text then
+    keep_cursor(cursor, lnum, text, new_text, #new_text - #text)
   end
 end
 
@@ -241,12 +268,7 @@ end
 function M.shift_visual(delta)
   local srow, _, erow, _ = selection_range()
   for lnum = srow, erow do
-    local text = vim.fn.getline(lnum)
-    local level = heading_level(text)
-    if level and level + delta >= 1 and level + delta <= MAX_LEVEL then
-      vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, true,
-        { ("#"):rep(level + delta) .. text:sub(level + 1) })
-    end
+    shift_line(lnum, delta)
   end
 end
 

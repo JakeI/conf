@@ -473,7 +473,7 @@ vim.keymap.set("n", "<leader>sP", function()
     vim.cmd("rightbelow vnew") -- a terminal must not reuse the source buffer
     vim.fn.jobstart({ "sh", "-c", "mdcat --ansi " .. vim.fn.shellescape(file) .. " | less -R" },
       { term = true })
-    vim.cmd("wincmd p") -- keep the cursor in the markdown buffer
+    vim.cmd("startinsert") -- focus the pager and send keys to it immediately
   else
     vim.fn.system({ "zathura", "--fork", "/tmp/nvim-current-md.pdf" })
   end

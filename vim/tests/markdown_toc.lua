@@ -2,8 +2,8 @@
 -- Run from vim/: nvim --headless -u NONE -i NONE -n -l tests/markdown_toc.lua
 --
 -- Covers: TOC buffer creation/naming/listing, entry rendering (indentation,
--- fenced-code skipping), <CR> jumping, statusline text, rebuild on save,
--- open_auto width rules, and the only-TOC-windows auto-quit condition.
+-- fenced-code skipping), <CR> jumping, statusline text, live updates, large
+-- scans/cancellation, open_auto width rules, and the only-TOC-windows quit rule.
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 vim.opt.runtimepath:prepend(root)
 local toc = require("markdown_toc")
@@ -21,6 +21,7 @@ local tmpdir = "/tmp/opencode/toc_tests"
 vim.fn.delete(tmpdir, "rf") -- leftovers from an aborted run
 vim.fn.mkdir(tmpdir, "p")
 vim.o.columns = 120 -- set BEFORE any window layout exists (no UI reflow headlessly)
+vim.g.markdown_toc_debounce = 50
 
 local function md_lines()
   return {
@@ -51,6 +52,8 @@ vim.bo.filetype = "markdown"
 vim.api.nvim_buf_set_lines(0, 0, -1, true, md_lines())
 vim.cmd("write " .. tmpdir .. "/doc.md")
 local mdwin = vim.api.nvim_get_current_win()
+local md_buf = vim.api.nvim_get_current_buf()
+vim.wo.number, vim.wo.relativenumber = true, true
 local statusline_before = vim.go.statusline
 toc.open()
 
@@ -62,6 +65,10 @@ check("open: named after the source file",
   tb and vim.api.nvim_buf_get_name(tb))
 local win = tb and vim.fn.bufwinid(tb)
 check("open: TOC window visible", win ~= nil and win ~= -1)
+check("open: TOC is left of the source", vim.api.nvim_win_get_position(win)[2]
+  < vim.api.nvim_win_get_position(mdwin)[2])
+check("open: TOC has no line numbers", not vim.wo[win].number and not vim.wo[win].relativenumber)
+check("open: source line numbers unchanged", vim.wo[mdwin].number and vim.wo[mdwin].relativenumber)
 check("open: global statusline unchanged", vim.go.statusline == statusline_before)
 if tb then
   local content = vim.api.nvim_buf_get_lines(tb, 0, -1, false)
@@ -99,7 +106,6 @@ end
 
 -- -- rebuild on save ----------------------------------------------------------
 if tb then
-  local md_buf = vim.fn.bufnr(tmpdir .. "/doc.md")
   vim.api.nvim_buf_set_lines(md_buf, -1, -1, true, { "## Appended" })
   vim.api.nvim_buf_call(md_buf, function() vim.cmd("silent write") end)
   local content = vim.api.nvim_buf_get_lines(tb, 0, -1, false)
@@ -108,6 +114,34 @@ if tb then
   check("refresh: window refit", vim.api.nvim_win_get_width(
     vim.fn.bufwinid(tb)) >= vim.fn.strdisplaywidth("    Nested") + 3)
 end
+
+-- Live changes (including API edits) need no write or synthetic TextChanged event.
+local function first_entry(buf)
+  return vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]
+end
+vim.api.nvim_buf_set_lines(md_buf, 0, 1, false, { "# Unsaved" })
+check("live: debounced, not rebuilt inside the edit", first_entry(tb) == "Title")
+check("live: unsaved heading updated", vim.wait(2000, function()
+  return first_entry(tb) == "Unsaved"
+end))
+check("live: source remains unsaved and focused",
+  vim.bo[md_buf].modified and vim.api.nvim_get_current_win() == mdwin)
+local tick = vim.api.nvim_buf_get_changedtick(tb)
+vim.api.nvim_buf_set_lines(md_buf, 0, 1, false, { "# Superseded" })
+vim.api.nvim_buf_set_lines(md_buf, 0, 1, false, { "# Latest" })
+check("live: rapid changes publish only the latest snapshot", vim.wait(2000, function()
+  return first_entry(tb) == "Latest"
+end) and vim.api.nvim_buf_get_changedtick(tb) == tick + 1)
+vim.api.nvim_buf_set_lines(md_buf, 0, -1, false, { "plain text" })
+check("live: removing all headings shows a hint", vim.wait(2000, function()
+  return first_entry(tb) == "(no headings found)"
+end))
+vim.api.nvim_buf_set_lines(md_buf, 0, -1, false, { "" })
+vim.cmd("only")
+toc.open_auto()
+tb = find_toc_buffer()
+check("empty: auto-opened with a hint", tb and first_entry(tb) == "(no headings found)")
+check("empty: source keeps focus", vim.api.nvim_get_current_win() == mdwin)
 
 -- -- open_auto width rules -----------------------------------------------------
 -- a second markdown file for the auto tests
@@ -136,6 +170,51 @@ local md_win = vim.api.nvim_get_current_win()
 check("auto: markdown window keeps >= 80 text columns",
   vim.api.nvim_win_get_width(md_win) - vim.fn.getwininfo(md_win)[1].textoff >= 80,
   tostring(md_win ~= -1 and vim.api.nvim_win_get_width(md_win)))
+
+-- More than 20,000 lines still update live, with fence state across batches.
+local source = vim.api.nvim_get_current_buf()
+local big = {}
+for i = 1, 25010 do big[i] = "body" end
+big[1], big[499], big[500] = "# Large", "````lua", "## hidden"
+big[501], big[750], big[1001] = "```", "## also hidden", "````"
+big[#big] = "## Last"
+local get_lines = vim.api.nvim_buf_get_lines
+local reads, max_read, heartbeat, yielded = 0, 0, false, false
+vim.api.nvim_buf_get_lines = function(buf, first, last, strict)
+  if buf == source then
+    reads = reads + 1
+    max_read = math.max(max_read, last - first)
+    if reads == 1 then vim.schedule(function() heartbeat = true end) end
+    if reads > 1 and heartbeat then yielded = true end
+  end
+  return get_lines(buf, first, last, strict)
+end
+vim.api.nvim_buf_set_lines(source, 0, -1, false, big)
+local updated = vim.wait(3000, function() return first_entry(tb2) == "Large" end)
+vim.api.nvim_buf_get_lines = get_lines
+check("large: live update without saving", updated)
+check("large: bounded reads yield to the event loop", reads > 1 and max_read <= 500 and yielded)
+check("large: fenced headings skipped across scan batches", vim.deep_equal(
+  get_lines(tb2, 0, -1, false), { "Large", "  Last" }))
+
+-- Interrupt an in-progress scan with another edit: its partial result must not publish.
+tick = vim.api.nvim_buf_get_changedtick(tb2)
+local interrupted = false
+vim.api.nvim_buf_get_lines = function(buf, first, last, strict)
+  if buf == source and not interrupted then
+    interrupted = true
+    vim.schedule(function()
+      vim.api.nvim_buf_set_lines(source, 0, -1, false, { "# Replacement" })
+    end)
+  end
+  return get_lines(buf, first, last, strict)
+end
+big[1] = "# Obsolete"
+vim.api.nvim_buf_set_lines(source, 0, -1, false, big)
+updated = vim.wait(3000, function() return first_entry(tb2) == "Replacement" end)
+vim.api.nvim_buf_get_lines = get_lines
+check("large: stale scan discarded after another edit", updated
+  and interrupted and vim.api.nvim_buf_get_changedtick(tb2) == tick + 1)
 
 -- -- only-toc-windows condition ------------------------------------------------
 -- every window shows a TOC -> true

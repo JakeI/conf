@@ -891,20 +891,50 @@ per the existing rule in `lua/plugins.lua`.
 
 - **Heading keys:** `<S-Down>`, `<S-Left>` and `<S-Right>` now also work in
   normal mode. Down creates a same-level heading and enters insert mode,
-  ready for its title. On an empty line immediately following another empty
-  line, it replaces the cursor line instead of adding a line below. Bare
-  `###` headings count too; shifting preserves their bare form and keeps an
-  end-of-line cursor at the end. Existing insert/visual mappings remain.
+  ready for its title. Placement rules of `<S-Down>`:
+  - after a line with text, exactly one blank line separates paragraph and
+    heading (one is added, an already-blank line below is reused);
+  - on an empty line immediately following another empty line, the heading
+    replaces the cursor line instead of adding a line below;
+  - on an empty line after text, or on an open heading line, the heading is
+    inserted directly below (as before);
+  - **closed fold:** the heading goes below the whole folded section
+    (separator rules applied to the fold-end line; blank lines *hidden
+    inside* the fold are never replaced). An open fold behaves like plain
+    text.
+  `<S-Left>`/`<S-Right>` on a heading whose fold is **closed** shift every
+  heading inside the fold — the same as selecting the fold range in visual
+  mode — with the per-heading 1..6 clamp (an h1 inside stays, the rest
+  still shift). Works with vim-markdown's `expr` folds and manual folds;
+  the fold stays closed afterwards. Bare `###` headings count as headings;
+  shifting preserves the bare form and keeps an end-of-line cursor at the
+  end. Existing insert/visual mappings remain.
 - **TOC sidebar:** `<leader>nt` opens a listed scratch buffer named
   `toc:<filename>`, with parent-directory disambiguation when needed, instead
   of vim-markdown's location list. It appears in the tabline and
   `<leader>fb`; its statusline says `TOC:` and the filename, retaining the
   label even when the name is truncated. `<CR>` jumps to the source heading;
-  `q` closes the sidebar. Entries are rebuilt on open/reopen and source save,
-  not on every edit; fenced code is skipped. The plugin's `:Toc`, `:Toch`
-  and `:Tocv` commands remain available.
-- **Startup:** `nvim file.md` opens the TOC automatically when headings exist,
-  leaving focus in the Markdown window. The sidebar autofits while reserving
+  `q` closes the sidebar. Fenced code is skipped. The plugin's `:Toc`,
+  `:Toch` and `:Tocv` commands remain available.
+- **TOC placement and empty files:** the sidebar opens on the **left**
+  (like `<leader>nn`'s netrw sidebar) with **no line numbers**. It opens for
+  every markdown buffer, including files without headings — the buffer then
+  shows the hint `(no headings found)` and refills as soon as a heading
+  appears. The startup auto-open no longer requires headings either.
+- **Live TOC updates (no save needed):** the source buffer is attached with
+  `nvim_buf_attach` (`on_lines`/`on_reload` — covers typing, undo, API edits);
+  each change restarts a per-TOC debounce timer (`vim.g.markdown_toc_debounce`
+  ms, default 250, minimum 50) before a rebuild. Rescans happen in ≤500-line
+  batches that yield to the event loop between `vim.schedule` steps, so even
+  25,000-line files stay responsive. Only *changed* snapshots are published
+  (a body edit that merely moves heading line numbers neither rewrites the
+  TOC nor resizes the window), and every edit/close increments a generation
+  that cancels in-flight scans — a stale partial scan can never replace
+  newer contents. There is deliberately no size cutoff: large buffers keep
+  updating live, just batched.
+- **Startup:** `nvim file.md` opens the TOC automatically (hint line for
+  files without headings), leaving focus in the Markdown window. The sidebar
+  autofits while reserving
   at least 80 **text** columns in the source, excluding number/sign/fold
   gutters; startup skips it if the terminal cannot fit that plus the minimum
   20-column sidebar and separator. With the current four-column source
@@ -914,10 +944,11 @@ per the existing rule in `lua/plugins.lua`.
   buffers are not discarded.
 - **Preview:** in a Zellij environment, `<leader>sP` renders the current
   on-disk file with `mdcat --ansi <file> | less -R` in a new right-hand
-  Neovim terminal buffer, then returns focus to the source. It does not
-  create a Zellij pane/tab or launch zathura. Outside Zellij, the existing
-  zathura PDF-preview action is unchanged. `mdcat` and `less` must be on PATH;
-  `--ansi` preserves styling through the pipe.
+  Neovim terminal buffer and **moves focus into it** (terminal insert mode,
+  via the existing `BufEnter term://*` rule plus an explicit `startinsert`).
+  It does not create a Zellij pane/tab or launch zathura. Outside Zellij,
+  the existing zathura PDF-preview action is unchanged. `mdcat` and `less`
+  must be on PATH; `--ansi` preserves styling through the pipe.
 
 Implementation/testing notes:
 
@@ -938,15 +969,41 @@ Implementation/testing notes:
   next characters follow the prefix. Mode-sensitive `nvim -l` tests drive
   complete key sequences rather than expecting insert mode to survive
   between separate `feedkeys` calls.
+- Fold tests in `nvim -l` scripts use manual folds (`:{range}fold` creates
+  *closed* folds); a real-config test additionally exercises
+  vim-markdown's `expr` folds (`zR`/`zc`). `foldclosedend()` of a heading
+  line is the first place after its folded section; `foldclosed() < 0` must
+  be checked before the double-empty-line rule, or a blank line hidden
+  inside a fold could be replaced.
+- The TOC live-update path is driven by `nvim_buf_attach` because
+  `nvim_buf_set_lines` (API edits) does **not** fire `TextChanged` on this
+  0.12-dev build; `nvim_exec_autocmds` fires it synthetically but the
+  buffer listener is the honest signal.
+- Testing quirk (harness, not product): a full `tmux send-keys` burst
+  (all keys in one sub-millisecond batch) mishandles pending typeahead in
+  **bullets.vim's `o` → `<Plug>(bullets-newline)` mapping** — the newline
+  and typed text end up reordered (`body## Live`). Pacing the keys ~50 ms
+  apart reproduces real typing and behaves correctly everywhere.
 
-Verification: `tests/markdown_headings.lua` (20 checks),
-`tests/markdown_toc.lua` (24 checks), and the expanded
-`tests/startup_config.py` exercise actual mappings, startup at
-100/104/105/120 columns, focus, real auto-exit, preview buffer isolation and
-the unchanged non-Zellij command (preview subprocesses mocked). The startup
-test now exits nonzero on Lua assertion failures rather than letting a
-subsequent `qa!` hide them. A tmux capture with real `Space s P` keys and
-real mdcat/less confirmed a single terminal preview, unchanged/focused
-Markdown, an intact TOC, and filenames containing spaces and a quote.
-That preview check simulated `ZELLIJ=1`; it was **not** run inside real
-Zellij, so an in-session confirmation remains useful.
+Verification: `tests/markdown_headings.lua` (40 checks — bare headings,
+EOL cursors, double-empty rule, blank-line paragraph separator incl.
+insert mode, closed-fold insert after the section with separator reuse and
+never touching hidden blanks, recursive fold shifting with per-heading
+clamp, open-fold behaviour, virtualedit) and `tests/markdown_toc.lua`
+(38 checks — creation/naming, rendering, jumping, statusline incl.
+truncation, live updates from API edits incl. debounce window and
+rapid-edit coalescing, hint on heading removal, empty-file auto-open,
+25,000-line batched scans that yield to the event loop, stale-scan
+cancellation, only-TOC-windows quit rule). The real-config suite
+`tests/startup_config.py` gained: real `S-Right/S-Left/S-Down` on a
+closed vim-markdown `expr` fold (recursive shift, insert after the
+section, fold stays closed), left-side/no-line-number checks, preview
+focus assertions (focus in the preview terminal), empty/heading-less/new
+markdown startup, and the 100/104/105/120-column startup widths. Two tmux
+captures with real paced keys confirmed: the live TOC updating while
+typing an unsaved heading (with rapid API edits coalescing to one final
+snapshot and a full rewrite republishing), and the preview taking focus
+(`-- TERMINAL --` mode, `(END)` from less) with the Markdown buffer
+unchanged in its own window and the TOC intact on the left. That preview
+check simulated `ZELLIJ=1`; it was **not** run inside real Zellij, so an
+in-session confirmation remains useful.

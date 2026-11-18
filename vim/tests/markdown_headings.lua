@@ -4,7 +4,7 @@
 -- Covers: bare ATX headings ("###" with no space/text) count as headings and
 -- shift with the cursor kept at end-of-line, the double-empty-line rule of
 -- insert_heading_below, insert-position preservation (normal + insert mode),
--- and level clamping at 1..6.
+-- paragraph spacing, closed/open folds, and per-heading level clamping at 1..6.
 --
 -- NOTE on mode: `nvim -l` scripts cannot hold insert mode across feedkeys
 -- calls, so mode-sensitive behaviour is driven through complete key sequences
@@ -26,6 +26,8 @@ end
 local function setup(lines, cursor)
   pcall(vim.cmd, "stopinsert")
   vim.cmd("enew!")
+  vim.wo.foldmethod = "manual"
+  vim.wo.foldenable = true
   vim.bo.filetype = "markdown"
   vim.api.nvim_buf_set_lines(0, 0, -1, true, lines)
   vim.api.nvim_win_set_cursor(0, { cursor, #(lines[cursor] or "") })
@@ -109,8 +111,8 @@ check("no heading: no-op", lines()[1] == "just text" and lines()[2] == "more tex
 -- -- insert_heading_below: inherits level across blank lines -------------------
 setup({ "## section", "body", "", "body2" }, 2)
 drive("<F3><Esc>")
-check("single empty above: heading inserted below", #lines() == 5
-  and lines()[3] == "## ", table.concat(lines(), "|"))
+check("existing paragraph separator preserved", #lines() == 5
+  and lines()[3] == "" and lines()[4] == "## ", table.concat(lines(), "|"))
 
 -- -- on an empty line following an empty line the heading replaces that line --
 setup({ "## section", "", "" }, 3)
@@ -142,7 +144,8 @@ check("no heading above: level 1", #lines() == 3 and lines()[3] == "# ",
 -- -- normal-mode S-Down on a non-empty line: heading below, typing after space -
 setup({ "## section", "body" }, 2)
 drive("<F3>Title<Esc>")
-check("normal mode: typed title lands after the space", lines()[3] == "## Title",
+check("normal mode: blank separator, typed title after the space", #lines() == 4
+  and lines()[3] == "" and lines()[4] == "## Title",
   table.concat(lines(), "|"))
 
 -- the real config permits virtual cursor positions past EOL
@@ -153,7 +156,106 @@ check("virtualedit: double-empty heading has no extra space",
   #lines() == 3 and lines()[3] == "## Title", table.concat(lines(), "|"))
 setup({ "## section", "body" }, 2)
 drive("<F3>Title<Esc>")
-check("virtualedit: heading below has no extra space", lines()[3] == "## Title",
+check("virtualedit: heading below has no extra space", #lines() == 4
+  and lines()[3] == "" and lines()[4] == "## Title",
+  table.concat(lines(), "|"))
+
+-- -- normal-mode S-Down on a non-empty line: blank line separates paragraph ---
+setup({ "## section", "paragraph text", "tail" }, 2)
+drive("<F3>Title<Esc>")
+check("paragraph: blank line + heading below", #lines() == 5
+  and lines()[3] == "" and lines()[4] == "## Title" and lines()[5] == "tail",
+  table.concat(lines(), "|"))
+
+-- -- an existing blank below already separates: no second blank ---------------
+setup({ "## section", "paragraph text", "", "tail" }, 2)
+drive("<F3>Title<Esc>")
+check("paragraph: existing blank reused", #lines() == 5
+  and lines()[3] == "" and lines()[4] == "## Title" and lines()[5] == "tail",
+  table.concat(lines(), "|"))
+
+setup({ "## section", "paragraph" }, 2)
+drive("A<F3>Title<Esc>")
+check("paragraph insert mode: blank separator and correct title position",
+  vim.deep_equal(lines(), { "## section", "paragraph", "", "## Title" }),
+  table.concat(lines(), "|"))
+
+setup({ "## section", "body" }, 1)
+drive("<F3>Sibling<Esc>")
+check("open heading: insertion directly below is unchanged",
+  vim.deep_equal(lines(), { "## section", "## Sibling", "body" }),
+  table.concat(lines(), "|"))
+
+-- -- closed fold: the heading goes below the whole folded section -------------
+setup({ "# Top", "## Section", "body one", "body two", "tail" }, 2)
+vim.wo.foldmethod = "manual"
+vim.cmd("silent 2,4fold")
+check("test setup: fold is closed", vim.fn.foldclosed(2) == 2)
+drive("<F3>Sub<Esc>")
+check("closed fold: heading inserted after the fold", #lines() == 7
+  and lines()[5] == "" and lines()[6] == "## Sub" and lines()[7] == "tail",
+  table.concat(lines(), "|"))
+check("closed fold: fold content untouched",
+  lines()[3] == "body one" and lines()[4] == "body two")
+check("closed fold: inserting below leaves the section closed", vim.fn.foldclosed(2) == 2)
+
+-- -- closed fold with a blank below: heading directly after the blank ---------
+setup({ "# Top", "## Section", "body", "", "tail" }, 2)
+vim.wo.foldmethod = "manual"
+vim.cmd("silent 2,3fold")
+drive("<F3>Sub<Esc>")
+check("closed fold: existing blank reused", #lines() == 6
+  and lines()[4] == "" and lines()[5] == "## Sub" and lines()[6] == "tail",
+  table.concat(lines(), "|"))
+
+setup({ "# Top", "## Section", "", "" }, 2)
+vim.cmd("silent 2,4fold")
+drive("<F3>Sibling<Esc>")
+check("closed fold: trailing blank lines are never replaced",
+  vim.deep_equal(lines(), { "# Top", "## Section", "", "", "## Sibling" }),
+  table.concat(lines(), "|"))
+check("closed fold: trailing-blank insertion stays outside the fold",
+  vim.fn.foldclosed(2) == 2 and vim.fn.foldclosed(5) == -1)
+
+-- -- closed fold: shift+right shifts EVERY heading inside the fold ------------
+setup({ "# A", "## B", "### C", "plain", "tail" }, 1)
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.wo.foldmethod = "manual"
+vim.cmd("silent 1,4fold")
+md.shift_heading(1)
+check("closed fold shift: all headings demoted", lines()[1] == "## A"
+  and lines()[2] == "### B" and lines()[3] == "#### C" and lines()[4] == "plain",
+  table.concat(lines(), "|"))
+cur = vim.api.nvim_win_get_cursor(0)
+check("closed fold shift: cursor kept on the top heading", cur[1] == 1 and cur[2] == 0,
+  string.format("L%d C%d", cur[1], cur[2]))
+check("closed fold shift: section stays closed", vim.fn.foldclosed(1) == 1)
+
+-- -- closed fold: shift+left clamps per heading (h1 stays) ---------------------
+setup({ "# A", "## B", "### C", "plain" }, 1)
+vim.wo.foldmethod = "manual"
+vim.cmd("silent 1,4fold")
+md.shift_heading(-1)
+check("closed fold clamp: h1 cannot promote", lines()[1] == "# A"
+  and lines()[2] == "# B" and lines()[3] == "## C",
+  table.concat(lines(), "|"))
+
+setup({ "###### A", "##### B", "plain" }, 1)
+vim.cmd("silent 1,3fold")
+md.shift_heading(1)
+check("closed fold clamp: h6 stays, other headings still demote",
+  vim.deep_equal(lines(), { "###### A", "###### B", "plain" }),
+  table.concat(lines(), "|"))
+
+-- -- an OPEN fold behaves like plain text (only the heading itself shifts) ----
+setup({ "# A", "## B", "text", "tail" }, 1)
+vim.wo.foldmethod = "manual"
+vim.cmd("silent 1,3fold")
+vim.cmd("normal! zv") -- open it again
+check("test setup: fold is open", vim.fn.foldclosed(1) == -1)
+md.shift_heading(1)
+check("open fold: only the heading shifts", lines()[1] == "## A"
+  and lines()[2] == "## B" and lines()[3] == "text",
   table.concat(lines(), "|"))
 
 io.write(("markdown_headings: %d passed, %d failed\n"):format(passed, #failed))

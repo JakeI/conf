@@ -2,6 +2,7 @@
 """Load the real config with representative filetypes; never contact a model."""
 from pathlib import Path
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 # Markdown's lazy ftplugin reload silently unmaps two already-missing mappings.
@@ -29,6 +30,14 @@ if vim.bo.filetype == "markdown" then
     return false
   end), "startup did not open the TOC")
   assert(vim.api.nvim_get_current_win() == source_win, "startup TOC stole focus")
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.b[vim.api.nvim_win_get_buf(win)].markdown_toc then
+      assert(vim.api.nvim_win_get_position(win)[2]
+        < vim.api.nvim_win_get_position(source_win)[2], "TOC must open to the left")
+      assert(not vim.wo[win].number and not vim.wo[win].relativenumber,
+        "TOC must not show line numbers")
+    end
+  end
   assert(vim.api.nvim_win_get_width(source_win)
     - vim.fn.getwininfo(source_win)[1].textoff >= 80, "startup TOC is too wide")
   local text = vim.api.nvim_buf_get_lines(source, 0, -1, false)
@@ -36,12 +45,33 @@ if vim.bo.filetype == "markdown" then
   local scratch = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_win_set_buf(source_win, scratch)
   vim.bo[scratch].filetype = "markdown"
+  local function keys(seq)
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(seq, true, false, true), "mx", false)
+  end
   vim.api.nvim_buf_set_lines(scratch, 0, -1, false, {"## section", "", ""})
   vim.api.nvim_win_set_cursor(source_win, {3, 0})
-  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(
-    "<S-Down>Title<Esc>", true, false, true), "mx", false)
+  vim.cmd("normal! zv")
+  keys("<S-Down>Title<Esc>")
   assert(vim.deep_equal(vim.api.nvim_buf_get_lines(scratch, 0, -1, false),
     {"## section", "", "## Title"}), "normal heading insertion changed spacing")
+  vim.api.nvim_buf_set_lines(scratch, 0, -1, false,
+    {"# Top", "", "## Folded", "body", "### Nested", "hidden", "## Next", "tail"})
+  vim.cmd("normal! zR")
+  vim.api.nvim_win_set_cursor(source_win, {3, 0})
+  vim.cmd("normal! zc")
+  assert(vim.fn.foldclosed(3) == 3, "real Markdown fold setup failed")
+  keys("<S-Right>")
+  assert(vim.fn.getline(3) == "### Folded" and vim.fn.getline(5) == "#### Nested"
+    and vim.fn.getline(7) == "## Next", "closed Markdown fold did not shift recursively")
+  keys("<S-Left>")
+  assert(vim.fn.getline(3) == "## Folded" and vim.fn.getline(5) == "### Nested",
+    "closed Markdown fold did not promote recursively")
+  keys("<S-Down>Sibling<Esc>")
+  assert(vim.deep_equal(vim.api.nvim_buf_get_lines(scratch, 0, -1, false),
+    {"# Top", "", "## Folded", "body", "### Nested", "hidden", "",
+      "## Sibling", "## Next", "tail"}), "new heading was inserted inside the folded section")
+  assert(vim.fn.foldclosed(3) == 3 and vim.fn.foldclosed(8) == -1,
+    "closed Markdown fold opened or swallowed the new heading")
   vim.api.nvim_win_set_buf(source_win, source)
   vim.api.nvim_buf_delete(scratch, {force = true})
 
@@ -63,7 +93,7 @@ if vim.bo.filetype == "markdown" then
   preview()
   vim.fn.jobstart = jobstart
   assert(starts == 1, "preview job did not start")
-  assert(vim.api.nvim_get_current_win() == source_win, "preview stole focus")
+  assert(vim.api.nvim_get_current_win() == preview_win, "preview did not receive focus")
   assert(vim.api.nvim_win_get_buf(source_win) == source, "source window changed buffer")
   assert(vim.bo[source].buftype == "", "source became a terminal")
   assert(vim.deep_equal(vim.api.nvim_buf_get_lines(source, 0, -1, false), text),
@@ -71,6 +101,7 @@ if vim.bo.filetype == "markdown" then
   assert(vim.api.nvim_win_get_position(preview_win)[2]
     > vim.api.nvim_win_get_position(source_win)[2], "preview must open to the right")
   vim.api.nvim_win_close(preview_win, true)
+  vim.cmd("stopinsert")
 
   vim.env.ZELLIJ = nil
   local viewed = false
@@ -129,3 +160,38 @@ for columns in (100, 104, 105, 120):
         f"markdown startup/quit at {columns} columns:\n{result.stdout}{result.stderr}"
     )
     print(f"startup_config: markdown startup/quit at {columns} columns passed")
+
+EMPTY_CHECK = r"""
+vim.schedule(function()
+  local ok, err = xpcall(function()
+    assert(vim.bo.filetype == "markdown", "empty-file TOC stole focus")
+    assert(#vim.api.nvim_list_wins() == 2, "empty-file TOC did not open")
+    local found = false
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      local buf = vim.api.nvim_win_get_buf(win)
+      if vim.b[buf].markdown_toc then
+        found = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == "(no headings found)"
+      end
+    end
+    assert(found, "missing no-headings hint")
+    vim.cmd("quit")
+  end, debug.traceback)
+  if not ok then io.stderr:write(tostring(err)); vim.cmd("cquit") end
+end)
+"""
+with tempfile.TemporaryDirectory(prefix="markdown-startup-", dir="/tmp/opencode") as tmp:
+    for name, text in (("empty", ""), ("paragraph", "No headings here.\n"), ("new", None)):
+        path = Path(tmp) / f"{name}.md"
+        if text is not None:
+            path.write_text(text)
+        result = subprocess.run(
+            ["nvim", "--headless", "-u", str(ROOT / "init.lua"), "-i", "NONE", "-n",
+             "--cmd", "let g:mathpreview_enabled = v:false",
+             "--cmd", "set columns=120", str(path),
+             "+lua " + EMPTY_CHECK.replace("\n", " ")],
+            cwd=ROOT, text=True, capture_output=True, timeout=15,
+        )
+        assert result.returncode == 0, (
+            f"{name} markdown startup:\n{result.stdout}{result.stderr}"
+        )
+        print(f"startup_config: {name} markdown TOC passed")

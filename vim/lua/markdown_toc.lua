@@ -1,7 +1,7 @@
 -- markdown_toc.lua – buffer-based markdown TOC sidebar.
 --
 -- Replaces vim-markdown's location-list TOC for <leader>nt: the TOC is a real
--- (scratch, listed) buffer named "toc:<file>.md" in a right-hand vsplit, so it
+-- (scratch, listed) buffer named "toc:<file>.md" in a left-hand vsplit, so it
 -- shows up properly in the tabline and buffer pickers, has its own statusline
 -- ("TOC: <file>"), and can be told to quit vim when it is the last window left.
 --
@@ -11,14 +11,17 @@
 --                         small for an 80-column markdown window, and returns
 --                         the cursor to the markdown buffer
 --
--- TOC content is a snapshot rebuilt on open, on <leader>nt again, and on
--- BufWritePost of the source buffer.
+-- TOC content is rebuilt on open, on <leader>nt again, on BufWritePost of
+-- the source buffer, and debounced on buffer edits (including undo and API
+-- edits; delay vim.g.markdown_toc_debounce ms, default 250). Large scans yield
+-- between batches rather than blocking the editor or falling back to saves.
 local M = {}
 
 local MIN_WIDTH = 20   -- never narrower than this
 local KEEP_TEXT = 80   -- text columns, excluding the number/sign/fold gutters
+local SCAN_LINES = 500 -- maximum source lines scanned in one event-loop turn
 
--- TOC buffer -> { source = bufnr, lnums = { ... }, title = "..." }
+-- TOC buffer -> source, rendered lines/line numbers, debounce timer and scan generation
 local meta = {}
 
 local function notify(msg)
@@ -28,38 +31,29 @@ end
 -- ---------------------------------------------------------------------------
 -- heading extraction (ATX only, like lua/markdown.lua; skips fenced blocks)
 -- ---------------------------------------------------------------------------
--- list of { lnum = 1-based line, level = 1..6, text = "title" }
-local function extract_headings(lines)
-  local entries = {}
-  local fence = nil -- first char of the currently open ``` / ~~~ fence, if any
+-- Carry fence state across batches, and render headings as they are found.
+local function scan_lines(scan, lines, offset)
   for i, line in ipairs(lines) do
     local opener = line:match("^%s*(```+)") or line:match("^%s*(~~~+)")
     if opener then
       local char = opener:sub(1, 1)
-      if fence == nil then
-        fence = char
-      elseif fence == char and line:match("^%s*" .. char .. "+%s*$") then
-        fence = nil
+      if scan.fence == nil then
+        scan.fence, scan.fence_length = char, #opener
+      elseif scan.fence == char and #opener >= scan.fence_length
+          and line:match("^%s*" .. char .. "+%s*$") then
+        scan.fence = nil
       end
-    elseif fence == nil then
+    elseif scan.fence == nil then
       local hashes, text = line:match("^(#+)%s+(%S.-)%s*$")
       local level = hashes and #hashes or nil
       if level and level <= 6 then
-        entries[#entries + 1] = { lnum = i, level = level, text = text }
+        local rendered = string.rep("  ", level - 1) .. text
+        scan.lines[#scan.lines + 1] = rendered
+        scan.lnums[#scan.lnums + 1] = offset + i
+        scan.width = math.max(scan.width, vim.fn.strdisplaywidth(rendered))
       end
     end
   end
-  return entries
-end
-
--- TOC display lines + the source line each one points to
-local function render(entries)
-  local lines, lnums = {}, {}
-  for _, e in ipairs(entries) do
-    lines[#lines + 1] = string.rep("  ", e.level - 1) .. e.text
-    lnums[#lnums + 1] = e.lnum
-  end
-  return lines, lnums
 end
 
 -- ---------------------------------------------------------------------------
@@ -102,13 +96,8 @@ local function source_gutter(source)
   return win and vim.fn.getwininfo(win)[1].textoff or 0
 end
 
-local function fit_width(lines, source, win)
-  local max = 0
-  for _, l in ipairs(lines) do
-    local w = vim.fn.strdisplaywidth(l)
-    if w > max then max = w end
-  end
-  local want = max + vim.fn.getwininfo(win)[1].textoff + 1
+local function fit_width(width, source, win)
+  local want = width + vim.fn.getwininfo(win)[1].textoff + 1
   local cap = math.max(0, vim.o.columns - KEEP_TEXT - source_gutter(source) - 1)
   return math.max(MIN_WIDTH, math.min(want, cap))
 end
@@ -127,21 +116,85 @@ local function sync_cursor(toc)
   vim.api.nvim_win_set_cursor(win, { best, 0 })
 end
 
--- (re)fill the TOC buffer from its source
-local function refresh(toc)
-  local m = meta[toc]
-  if not m or not vim.api.nvim_buf_is_valid(m.source) then return end
-  local lines, lnums = render(extract_headings(vim.api.nvim_buf_get_lines(m.source, 0, -1, false)))
-  vim.bo[toc].modifiable = true
-  vim.api.nvim_buf_set_lines(toc, 0, -1, false, #lines > 0 and lines
-    or { "(no headings yet — save after adding some)" })
-  vim.bo[toc].modifiable = false
-  m.lnums = lnums
+local function cancel_refresh(m)
+  m.generation = (m.generation or 0) + 1
+  if m.timer then m.timer:stop() end
+end
+
+-- Only publish a complete, current snapshot. Body-only edits can move heading
+-- line numbers without changing the TOC text: don't rewrite or resize in that case.
+local function publish(toc, m, scan)
+  local lines = #scan.lines > 0 and scan.lines or { "(no headings found)" }
+  if not vim.deep_equal(lines, m.lines) then
+    vim.bo[toc].modifiable = true
+    vim.api.nvim_buf_set_lines(toc, 0, -1, false, lines)
+    vim.bo[toc].modifiable = false
+    m.lines = lines
+  end
+  m.lnums = scan.lnums
   local win = window_showing(toc)
   if win then
-    vim.api.nvim_win_set_width(win, fit_width(lines, m.source, win))
+    local width = fit_width(scan.width, m.source, win)
+    if vim.api.nvim_win_get_width(win) ~= width then vim.api.nvim_win_set_width(win, width) end
     sync_cursor(toc)
   end
+end
+
+-- Rebuild in bounded batches. Edits or sidebar teardown invalidate unfinished
+-- scans, so stale callbacks can never replace newer contents.
+local function refresh(toc)
+  local m = meta[toc]
+  if not m or not vim.api.nvim_buf_is_loaded(m.source) then return end
+  cancel_refresh(m)
+  local generation = m.generation
+  local tick = vim.api.nvim_buf_get_changedtick(m.source)
+  local total, offset = vim.api.nvim_buf_line_count(m.source), 0
+  local scan = { lines = {}, lnums = {}, width = 0 }
+  local function step()
+    if meta[toc] ~= m or m.generation ~= generation
+        or not vim.api.nvim_buf_is_valid(toc) or not vim.api.nvim_buf_is_loaded(m.source)
+        or vim.api.nvim_buf_get_changedtick(m.source) ~= tick then return end
+    local last = math.min(offset + SCAN_LINES, total)
+    scan_lines(scan, vim.api.nvim_buf_get_lines(m.source, offset, last, false), offset)
+    offset = last
+    if offset < total then
+      vim.schedule(step)
+    else
+      publish(toc, m, scan)
+    end
+  end
+  step()
+end
+
+local function schedule_live_refresh(toc)
+  local m = meta[toc]
+  if not m then return end
+  cancel_refresh(m)
+  local generation = m.generation
+  local delay = math.max(50, tonumber(vim.g.markdown_toc_debounce) or 250)
+  if not m.timer then m.timer = assert(vim.uv.new_timer()) end
+  m.timer:start(delay, 0, vim.schedule_wrap(function()
+    if meta[toc] == m and m.generation == generation then refresh(toc) end
+  end))
+end
+
+local function watch_source(toc)
+  local m = meta[toc]
+  if m.attached then return end
+  m.attached = vim.api.nvim_buf_attach(m.source, false, {
+    on_lines = function()
+      if meta[toc] ~= m then return true end -- detach this listener
+      schedule_live_refresh(toc)
+    end,
+    on_reload = function()
+      if meta[toc] ~= m then return true end
+      schedule_live_refresh(toc)
+    end,
+    on_detach = function()
+      m.attached = false
+      cancel_refresh(m)
+    end,
+  })
 end
 
 -- ---------------------------------------------------------------------------
@@ -166,7 +219,33 @@ vim.api.nvim_create_autocmd("BufWritePost", {
 -- when the TOC buffer dies, forget it
 vim.api.nvim_create_autocmd("BufWipeout", {
   group = augroup,
-  callback = function(args) meta[args.buf] = nil end,
+  callback = function(args)
+    local m = meta[args.buf]
+    if m then
+      cancel_refresh(m)
+      if m.timer then m.timer:close() m.timer = nil end
+      meta[args.buf] = nil
+    end
+  end,
+})
+vim.api.nvim_create_autocmd("VimLeavePre", {
+  group = augroup,
+  callback = function()
+    for _, m in pairs(meta) do
+      cancel_refresh(m)
+      if m.timer then m.timer:close() m.timer = nil end
+    end
+  end,
+})
+vim.api.nvim_create_autocmd("BufWinEnter", {
+  group = augroup,
+  callback = function(args)
+    if not meta[args.buf] then return end
+    for _, win in ipairs(vim.fn.win_findbuf(args.buf)) do
+      vim.wo[win].number = false
+      vim.wo[win].relativenumber = false
+    end
+  end,
 })
 
 -- true when every window on screen shows one of our TOC sidebars
@@ -225,11 +304,6 @@ function M.open(focus_source)
     notify("not a markdown buffer")
     return
   end
-  local entries = extract_headings(vim.api.nvim_buf_get_lines(source, 0, -1, false))
-  if #entries == 0 then
-    notify("no headings in " .. (vim.api.nvim_buf_get_name(source):match("[^/]+$") or "buffer"))
-    return
-  end
 
   -- reuse an existing TOC for this source, else create one
   local toc
@@ -241,25 +315,26 @@ function M.open(focus_source)
     vim.bo[toc].bufhidden = "wipe"
     local ok, name = pcall(vim.api.nvim_buf_set_name, toc, toc_name(source))
     if not ok then name = "toc:buffer" vim.api.nvim_buf_set_name(toc, name) end
-    meta[toc] = { source = source }
+    meta[toc] = { source = source, lnums = {} }
     vim.b[toc].markdown_toc = true -- statusline.lua renders TOC info for this buffer
     vim.bo[toc].filetype = "markdowntoc"
     vim.api.nvim_buf_set_keymap(toc, "n", "<CR>", "", {
       callback = function() jump(toc) end, desc = "go to heading in the markdown buffer", silent = true })
     vim.api.nvim_buf_set_keymap(toc, "n", "q", "<Cmd>close<CR>",
       { desc = "close the TOC sidebar", silent = true })
-    refresh(toc)
-  else
-    refresh(toc)
   end
+  watch_source(toc)
 
-  -- open (or focus) the window: right-hand vsplit, autofit width
+  -- open (or focus) the window: LEFT-hand vsplit (like <leader>nn's netrw
+  -- sidebar), autofit width, no line numbers
   local win = window_showing(toc)
   if not win then
-    vim.cmd("rightbelow vsplit")
+    vim.cmd("topleft vsplit")
     win = vim.api.nvim_get_current_win()
     vim.api.nvim_win_set_buf(win, toc)
   end
+  vim.wo[win].number = false
+  vim.wo[win].relativenumber = false
   vim.api.nvim_set_current_win(win)
   refresh(toc)
 
@@ -269,11 +344,10 @@ function M.open(focus_source)
   end
 end
 
--- startup variant: skip when the markdown window would get < KEEP_TEXT columns
+-- startup variant: opens even for files without headings (hint line), but
+-- skips when the markdown window would get < KEEP_TEXT text columns
 function M.open_auto()
   local source = vim.api.nvim_get_current_buf()
-  local entries = extract_headings(vim.api.nvim_buf_get_lines(source, 0, -1, false))
-  if #entries == 0 then return end
   local need = MIN_WIDTH + KEEP_TEXT + source_gutter(source) + 1
   if vim.o.columns < need then return end -- too small even for the minimum TOC
   M.open(true) -- focus_source: cursor ends in the markdown buffer
