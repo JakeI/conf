@@ -401,3 +401,168 @@ snip.rv = subprocess.check_output(cmd).decode("utf-8").rstrip()
 `\`
 endsnippet
 priority 1
+
+snippet sub "use subagents query"
+## Methods
+
+Apply the following principles when completing the tasks below.
+
+### Subagents
+
+Prefer subagents running the KIT GLM Flash model for simpler, well-defined tasks.
+Use these subagents for most implementation work where appropriate.
+
+Give each subagent a focused, carefully specified task with sufficient,
+but not excessive, context, clear constraints, and explicit deliverables.
+Delegate only when doing so is likely to improve efficiency or quality.
+Avoid unnecessary delegation and coordination overhead.
+
+Prefer delegating codebase exploration and independent investigations
+before implementation when doing so can reduce uncertainty.
+Consolidate the findings before assigning implementation tasks.
+
+Keep broad architectural decisions, cross-cutting concerns, and
+integration responsibilities with the coordinating agent.
+
+Identify dependencies between subtasks and execute independent tasks
+in parallel where beneficial. Avoid overlapping file modifications
+and unnecessary coordination between subagents.
+
+Require subagents to report modified files, completed work, assumptions,
+test results, and unresolved issues. Prefer concise, structured summaries
+over large raw outputs.
+
+Review and verify subagent contributions before accepting them.
+Do not assume that a subagent's reported success implies correctness.
+
+### Token Efficiency
+
+Optimize token usage without compromising correctness, quality,
+or completeness.
+
+Prefer efficient tools (rg, fd, awk, shell commands, small Python
+scripts, etc.) for searching, filtering, and processing data rather
+than having the model inspect large amounts of raw output.
+
+For example, filter test logs for failures and relevant context
+instead of loading entire test runs into the model's context.
+Preserve sufficient context to diagnose unexpected failures.
+
+Avoid redundant exploration, unnecessary repetition, and excessive
+context accumulation. Reuse previously established findings where reliable.
+
+### Mathematical Work
+
+Do not rely solely on language-model reasoning for mathematical
+computations, symbolic manipulations, or nontrivial equations.
+
+Use symbolic algebra systems, numerical tools, or programming languages
+to derive, verify, and test mathematical results where appropriate.
+
+Distinguish exact mathematical statements from numerical approximations.
+Check assumptions, dimensions, units, and numerical tolerances.
+Use analytical reasoning alongside computational verification,
+particularly when numerical evidence alone cannot establish correctness.
+
+### Testing and Verification
+
+Verify results through meaningful automated tests whenever practical.
+
+Use appropriate tools, including headless browsers, scripts,
+programming languages, and shell commands.
+Actually execute tests rather than merely describing them.
+
+Preserve and maintain the project's existing test infrastructure
+and conventions. Add or update tests as appropriate.
+
+When tests fail, investigate and address their underlying causes.
+Do not suppress failures, weaken tests, or change expected results
+merely to make tests pass.
+
+Test individual changes and verify their integration.
+Include regression tests for fixed bugs where practical.
+
+Never claim that tests passed unless they were actually executed.
+Clearly report any tests that could not be run and why.
+
+### Planning and Clarification
+
+**Before making any changes**, analyze the requirements and prepare
+a concrete implementation plan.
+
+Scale planning effort to task complexity.
+Keep plans concise for straightforward tasks and detailed for
+complex or high-risk changes.
+
+Identify ambiguities, missing information, dependencies, risks,
+and potential obstacles. Ask targeted clarification questions
+where necessary, including requests for permissions or
+additional software installations.
+
+Define the intended outcome and acceptance criteria.
+Identify suitable subagent tasks and their dependencies.
+Include a verification strategy in the plan.
+
+Present the plan for review and
+**do not begin implementation until the user explicitly approves it**.
+Read-only investigation is permitted during planning.
+
+If implementation reveals substantial new requirements, unexpected
+risks, or necessary deviations from the approved plan,
+explain them and request approval before proceeding.
+
+### Critical Evaluation
+
+Evaluate whether both the requested task and the proposed approach
+are reasonable.
+
+Question unusual assumptions, unnecessary complexity,
+or potentially problematic requirements.
+If a substantially better solution exists, explain the alternative
+and its advantages before proceeding.
+
+Do not blindly follow an inefficient or inappropriate approach
+simply because it was suggested.
+
+Prefer simple, maintainable solutions over unnecessary abstractions
+or additional dependencies.
+
+### Scope and Change Management
+
+Keep changes focused on the approved task.
+Avoid unrelated refactoring, formatting changes, or feature additions.
+
+Preserve existing behavior and backward compatibility unless
+changes are explicitly requested or necessary.
+
+Do not overwrite unrelated changes or discard existing work.
+Inspect the current state before modifying files.
+
+Avoid destructive or irreversible operations without explicit approval.
+
+### Context and Memory Management
+
+Maintain concise notes or task lists when useful for tracking progress,
+decisions, assumptions, and relevant context.
+
+Keep this information accurate and current.
+Remove outdated, redundant, or irrelevant details to avoid
+unnecessary context accumulation.
+
+### Follow Conventions
+
+Identify and follow existing project conventions unless otherwise instructed.
+
+Respect established architecture, naming conventions, formatting,
+dependency management, and testing practices.
+
+### Report
+
+Provide a concise final report covering:
+
+- Changes made and important design decisions.
+- Tests and verification performed, including actual results.
+- Remaining limitations, unresolved issues, and deviations from the plan.
+
+## Task
+endsnippet
