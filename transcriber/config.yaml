@@ -16,7 +16,7 @@ status_file: /tmp/transcrber-status.json
 
 transcribe:
   model: small
-  engine: local
+  engine: kit
   language: ""
   diarization: true
   timestamps: false
