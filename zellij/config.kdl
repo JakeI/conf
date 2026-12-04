@@ -291,3 +291,6 @@ themes {
     }
 }
 theme "tmux"
+
+session_serialization false
+on_force_close "quit"
