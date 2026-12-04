@@ -352,7 +352,7 @@ alias g++20="g++ -std=c++20"
 
 #  Zellij {{{
 [[ -r "$HOME/conf/zellij/shell.zsh" ]] && source "$HOME/conf/zellij/shell.zsh"
-alias za='zellij a -c -i 0' # attach to oldest session or create one if noen exists
+alias za='zellij a --create --index 0' # attach to oldest session or create one if noen exists
 #  }}}
 
 #  fzf {{{
