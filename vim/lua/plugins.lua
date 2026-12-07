@@ -488,6 +488,30 @@ return {
   },
 
   ---------------------------------------------------------------------------
+  -- ANSI escape sequences → real highlighting (zellij EditScrollback --ansi
+  -- dumps its scrollback to a /tmp/<uuid>.dump file; baleia colorizes it)
+  ---------------------------------------------------------------------------
+  {
+    "m00qek/baleia.nvim",
+    -- eager: the BufReadPost for a zellij scrollback dump fires during
+    -- startup, before any lazy event would have loaded the plugin
+    lazy = false,
+    opts = { strip_ansi_codes = true },
+    config = function(_, opts)
+      local baleia = require("baleia").setup(opts)
+      vim.api.nvim_create_autocmd("BufReadPost", {
+        group = vim.api.nvim_create_augroup("BaleiaAnsi", { clear = true }),
+        pattern = "*.dump",
+        callback = function() baleia.once(vim.api.nvim_get_current_buf()) end,
+        desc = "colorize zellij scrollback dumps (EditScrollback ansi)",
+      })
+      vim.api.nvim_create_user_command("BaleiaColorize",
+        function() baleia.once(vim.api.nvim_get_current_buf()) end,
+        { desc = "colorize ANSI escape codes in the current buffer" })
+    end,
+  },
+
+  ---------------------------------------------------------------------------
   -- search & replace across the project (same keys as before)
   ---------------------------------------------------------------------------
   {

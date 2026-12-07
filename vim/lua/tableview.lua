@@ -583,6 +583,12 @@ function M.open(name)
   vim.cmd("botright new")
   local term_buf = vim.api.nvim_get_current_buf()
   vim.api.nvim_set_option_value("buflisted", false, { buf = term_buf })
+  -- drop straight into Terminal mode so keys reach sc-im without a manual `i`
+  vim.defer_fn(function()
+    if vim.api.nvim_buf_is_valid(term_buf) and vim.api.nvim_win_get_buf(0) == term_buf then
+      vim.cmd("startinsert")
+    end
+  end, 60)
   vim.fn.jobstart(viewer.argv(tsv_path), {
     term = true,
     on_exit = vim.schedule_wrap(function()
