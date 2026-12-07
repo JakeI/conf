@@ -1145,6 +1145,21 @@ colors — an inherent trade-off of editing the dump as text.
   single-naming contract (41 checks pass).
 - Full `tests/run.py`: **all 11 offline suites pass**.
 
+### Markdown tables widened by the viewer survive the round trip
+
+`render_md` clipped the read-back to the column count of the original
+`---` separator row, so a column added in sc-im (data in a column that did
+not exist when the table was exported) was silently dropped — sc-im saves
+it fine, Neovim threw it away. `render_md` now widens to the widest row:
+the added column gets its own `---` separator cell and rows without a
+value there are padded empty. Verified end to end: markdown table →
+`<leader>te` → header `note` in C1 (string via `<`), `42` in C2 (number
+via `=`) → `ZZ` → the buffer shows the third column with its separator
+and the value, surrounding text untouched. Regression test in
+`startup_config.py` (`markdown table widened by viewer columns passed`).
+Note sc-im itself serializes numbers with two decimals (`3` comes back
+`3.00`) — that is sc-im's own `.tab` output, not the round trip.
+
 ### Limitations
 
 - Saving the scrollback editor strips colors from the restored scrollback

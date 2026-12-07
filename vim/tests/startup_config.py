@@ -451,3 +451,43 @@ with tempfile.TemporaryDirectory(prefix="baleia-startup-", dir="/tmp/opencode") 
         f"baleia:\n{result.stdout}{result.stderr}"
     )
     print("startup_config: baleia ANSI colorize passed")
+
+# Markdown tables must survive columns added in the viewer: sc-im saves the
+# extra column into the .tab file, so the read-back render has to widen past
+# the separator row instead of clipping to the original column count.
+MD_WIDEN_CHECK = r"""
+vim.schedule(function()
+  local ok, err = xpcall(function()
+    vim.api.nvim_buf_set_lines(0, 0, -1, false,
+      { "before", "", "| fruit | count |", "| ----- | ----- |",
+        "| apple | 3     |", "| pear  | 5     |", "", "after" })
+    local t = require("tableview").detect(0, 3)
+    assert(t and t.kind == "markdown", "markdown table not detected")
+    local rows = t.rows
+    rows[1][3] = "note"
+    rows[2][3] = "42"
+    local lines = t.render(rows)
+    assert(lines[1] == "| fruit | count | note |", "header: " .. lines[1])
+    assert(lines[2] == "| ----- | ----- | ---- |",
+      "added column needs its own separator: " .. lines[2])
+    assert(lines[3] == "| apple | 3     | 42   |", "value row: " .. lines[3])
+    assert(lines[4] == "| pear  | 5     |      |",
+      "rows without the new cell are padded: " .. lines[4])
+    local plain = t.render({ { "a", "b" }, { "c", "d" } })
+    assert(plain[1] == "| a     | b     |" and plain[2] == "| ----- | ----- |",
+      "two-column table changed: " .. vim.inspect(plain))
+    vim.cmd("qa!")
+  end, debug.traceback)
+  if not ok then io.stderr:write(tostring(err)); vim.cmd("cquit") end
+end)
+"""
+result = subprocess.run(
+    ["nvim", "--headless", "-u", str(ROOT / "init.lua"), "-i", "NONE", "-n",
+     "--cmd", "let g:mathpreview_enabled = v:false",
+     "+lua " + MD_WIDEN_CHECK.replace("\n", " ")],
+    cwd=ROOT, text=True, capture_output=True, timeout=30,
+)
+assert result.returncode == 0, (
+    f"markdown widen:\\n{result.stdout}{result.stderr}"
+)
+print("startup_config: markdown table widened by viewer columns passed")

@@ -75,10 +75,12 @@ local function parse_md(lines)
 end
 
 local function render_md(rows, sep)
+  -- columns can be added in the viewer: widen past the separator row's width
   local n = #sep
+  for _, r in ipairs(rows) do n = math.max(n, #r) end
   local widths = {}
   for i = 1, n do
-    widths[i] = #sep[i]
+    widths[i] = sep[i] and #sep[i] or 3
     for _, r in ipairs(rows) do
       if r[i] then widths[i] = math.max(widths[i], #r[i]) end
     end
@@ -93,7 +95,8 @@ local function render_md(rows, sep)
   end
   local sepcells = {}
   for i = 1, n do
-    sepcells[i] = (sep[i] or "---") .. string.rep("-", widths[i] - #sep[i])
+    local s = sep[i] or "---" -- columns added in the viewer get a plain --- column
+    sepcells[i] = s .. string.rep("-", widths[i] - #s)
   end
   table.insert(out, 2, "| " .. table.concat(sepcells, " | ") .. " |")
   return out
