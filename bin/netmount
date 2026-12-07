@@ -27,6 +27,13 @@ SHARES=(
     "R|\\\\irs-srv-daten.irs.kit.edu\\doktoranden\$"
 )
 
+# width of the UNC column, so mount/done output aligns like a table
+UNC_WIDTH=0
+for entry in "${SHARES[@]}"; do
+    unc="${entry#*|}"
+    (( ${#unc} > UNC_WIDTH )) && UNC_WIDTH=${#unc}
+done
+
 usage() {
     cat <<EOF
 netmount - mount/unmount KIT-IRS network shares (net.exe + CIFS)
@@ -71,16 +78,32 @@ cifs_is_mounted() { # drive letter
     mountpoint -q "$(cifs_target "$1")"
 }
 
-cifs_mount() { # drive|unc
+status_join() { # status parts... -> "a · b · c" (dim separators)
+    local out="$1" p
+    shift
+    for p in "$@"; do
+        p="${p#"${p%%[! ]*}"}"    # strip leading spaces (empty icon in plain mode)
+        out+=" ${DIM}·${R} ${p}"
+    done
+    printf '%s' "$out"
+}
+
+print_share_line() { # drive unc status ok(1/0) -> one aligned table line
+    local icon="${GRN}${ICO_SHARE}${R}"
+    (( "$4" )) || icon="${RED}${ICO_SHARE}${R}"
+    local prefix=""
+    [[ -n "$ICO_SHARE" ]] && prefix="$icon  "
+    printf '%s%s%s%s %s%-*s%s  %s\n' \
+        "$prefix" "$CYN$B" "$1:" "$R" \
+        "$DIM" "$UNC_WIDTH" "$2" "$R" \
+        "$3"
+}
+
+cifs_mount() { # drive|unc; quiet, returns 0/1, diagnostics on stderr
     local drive="${1%%|*}" unc="${1#*|}"
     local target cifs_unc opts
     target=$(cifs_target "$drive")
     cifs_unc="${unc//\\/\/}"          # \\server\share\path -> //server/share/path
-
-    if cifs_is_mounted "$drive"; then
-        echo "$drive: CIFS already mounted at $target"
-        return 0
-    fi
 
     if [[ ! -f "$CREDS_FILE" ]]; then
         echo "$drive: no credentials file at $CREDS_FILE - run 'netmount setup'" >&2
@@ -93,45 +116,44 @@ cifs_mount() { # drive|unc
 
     opts="credentials=$CREDS_FILE,uid=$(id -u),gid=$(id -g),vers=3.1.1"
 
-    sudo "$MKDIR" -p "$target"
-    echo "Mounting CIFS $cifs_unc at $target ..."
-    if sudo "$MOUNT_CIFS" "$cifs_unc" "$target" -o "$opts"; then
-        echo "$drive: CIFS mounted at $target"
-    else
-        echo "$drive: WARNING: CIFS mount failed (check username/password in $CREDS_FILE)" >&2
+    sudo "$MKDIR" -p "$target" || return 1
+    sudo "$MOUNT_CIFS" "$cifs_unc" "$target" -o "$opts" || {
+        echo "$drive: CIFS mount failed (check username/password in $CREDS_FILE)" >&2
         return 1
-    fi
+    }
 }
 
-cifs_unmount() { # drive letter
-    local target
-    target=$(cifs_target "$1")
-    if ! cifs_is_mounted "$1"; then
-        return 0
-    fi
-    echo "Unmounting CIFS $target ..."
-    if sudo "$UMOUNT" "$target"; then
-        echo "$1: CIFS unmounted."
-    else
-        echo "$1: WARNING: failed to unmount $target" >&2
-        return 1
-    fi
+cifs_unmount() { # drive letter; quiet, returns 0/1
+    sudo "$UMOUNT" "$(cifs_target "$1")"
 }
 
-mount_share() { # drive|unc
+mount_share() { # drive|unc -> one aligned table line
     local drive="${1%%|*}" unc="${1#*|}"
+    local parts=() ok=1
+
     if is_mounted "$drive"; then
-        echo "$drive: is already mounted on the Windows side ($unc)"
+        parts+=("${DIM}net.exe already mounted${R}")
+    elif net.exe use "${drive}:" "$unc" /persistent:no >/dev/null 2>&1; then
+        parts+=("${GRN}${ICO_OK}${R} net.exe mounted")
     else
-        echo "Mounting $drive: -> $unc (net.exe) ..."
-        if net.exe use "${drive}:" "$unc" /persistent:no; then
-            echo "$drive: mounted on the Windows side."
+        parts+=("${RED}${ICO_FAIL}${R} net.exe mount FAILED")
+        print_share_line "$drive" "$unc" "$(status_join "${parts[@]}")" 0
+        return 1
+    fi
+
+    if (( ! NO_CIFS )); then
+        if cifs_is_mounted "$drive"; then
+            parts+=("${DIM}cifs already mounted at $(cifs_target "$drive")${R}")
+        elif cifs_mount "$1"; then
+            parts+=("${GRN}${ICO_OK}${R} cifs mounted at $(cifs_target "$drive")")
         else
-            echo "$drive: FAILED to mount $unc" >&2
-            return 1
+            parts+=("${RED}${ICO_FAIL}${R} cifs mount FAILED")
+            ok=0
         fi
     fi
-    (( NO_CIFS )) || cifs_mount "$1"
+
+    print_share_line "$drive" "$unc" "$(status_join "${parts[@]}")" "$ok"
+    (( ok ))
 }
 
 do_fzf() {
@@ -145,6 +167,17 @@ do_fzf() {
     mount_share "${selection%%:*}|${selection#*:  }"
 }
 
+# --- output decoration: ANSI colors + nerdfont icons only on a terminal ---
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    R=$'\e[0m' B=$'\e[1m' DIM=$'\e[2m' RED=$'\e[31m' GRN=$'\e[32m' CYN=$'\e[36m'
+    ICO_OK=$'\uf00c'      # check
+    ICO_FAIL=$'\uf00d'    # cross
+    ICO_SHARE=$'\uf233'   # server
+else
+    R='' B='' DIM='' RED='' GRN='' CYN=''
+    ICO_OK='' ICO_FAIL='' ICO_SHARE=''
+fi
+
 do_done() {
     local any=0
     for entry in "${SHARES[@]}"; do
@@ -152,23 +185,31 @@ do_done() {
         local mounted_cifs=0 mounted_win=0
         if (( ! NO_CIFS )) && cifs_is_mounted "$drive"; then mounted_cifs=1; fi
         is_mounted "$drive" && mounted_win=1
-        if (( ! mounted_cifs && ! mounted_win )); then
-            continue
-        fi
+        (( mounted_cifs || mounted_win )) || continue
         any=1
-        echo "--- $drive: ($unc)"
-        (( mounted_cifs )) && cifs_unmount "$drive"
-        if (( mounted_win )); then
-            echo "Deleting net.exe mapping $drive: ..."
-            if net.exe use "${drive}:" /delete /y; then
-                echo "$drive: unmounted."
+
+        local parts=() ok=1
+        if (( mounted_cifs )); then
+            if cifs_unmount "$drive"; then
+                parts+=("${GRN}${ICO_OK}${R} cifs unmounted")
             else
-                echo "$drive: FAILED to unmount net.exe mapping" >&2
+                parts+=("${RED}${ICO_FAIL}${R} cifs unmount FAILED")
+                ok=0
             fi
         fi
+        if (( mounted_win )); then
+            if net.exe use "${drive}:" /delete /y >/dev/null 2>&1; then
+                parts+=("${GRN}${ICO_OK}${R} net.exe mapping deleted")
+            else
+                parts+=("${RED}${ICO_FAIL}${R} net.exe delete FAILED")
+                ok=0
+            fi
+        fi
+
+        print_share_line "$drive" "$unc" "$(status_join "${parts[@]}")" "$ok"
     done
     if (( ! any )); then
-        echo "None of the known shares is currently mounted."
+        printf '%sNone of the known shares is currently mounted.%s\n' "$DIM" "$R"
     fi
 }
 
@@ -184,7 +225,9 @@ do_setup() {
     fi
 
     local rule
-    rule="$(id -un) ALL=(root) NOPASSWD: $MOUNT_CIFS, $UMOUNT $MOUNT_BASE/*, $MKDIR $MOUNT_BASE/*"
+    # NOTE: sudoers matches arguments from the first one, so the mkdir rule
+    # must include the -p flag the script always passes.
+    rule="$(id -un) ALL=(root) NOPASSWD: $MOUNT_CIFS, $UMOUNT $MOUNT_BASE/*, $MKDIR -p $MOUNT_BASE/*"
     echo "Installing sudoers rule:"
     echo "  $rule"
     echo "$rule" | sudo tee /etc/sudoers.d/netmount >/dev/null
