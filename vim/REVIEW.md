@@ -1031,3 +1031,126 @@ snapshot and a full rewrite republishing), and the preview taking focus
 unchanged in its own window and the TOC intact on the left. That preview
 check simulated `ZELLIJ=1`; it was **not** run inside real Zellij, so an
 in-session confirmation remains useful.
+
+## Tab-buffer moves, tabline styling, sc-im and zellij scrollback (2026-12-07)
+
+Four changes from this round; the sc-im keybindings live outside the repo
+in `~/.config/sc-im/scimrc`.
+
+### `<C-w>N` / `<C-w>P`: move the current buffer to the next/previous tab
+
+The old `:tabmove ±1` mappings errored (`E475`) at the edges and could not
+create tabs. The new `move_buf_to_tab(dir)` in `init.lua`:
+
+- is count-aware (`2<C-w>N` moves two places);
+- creates a tab at the edges (`0tabnew` before the first, `$tabnew` after
+  the last) and deletes the scratch buffer `tabnew` plants in it;
+- has the buffer take over the focused window of the target tab;
+- closes the source window afterwards (collapsing its tab when it was that
+  tab's only window), then puts focus back on the window that received the
+  buffer, so focus follows the buffer.
+
+Implementation traps found while testing: `:tabnew` inserts **after the
+current tab**, not at the end — the edge case needs `$tabnew`; and
+`:0tabnew`/`:tabnew` give the new tab an empty scratch buffer that must be
+deleted or it lingers in the buffer list.
+
+### Tabline styling
+
+Light, mono-friendly styling matching the atom colorscheme: `TabLineFill`
+(`#102030` bg / grey40 fg), `TabLine` (same bg, grey50), `TabLineSel`
+(`#203040` bg, grey90, bold). `statusline.tabline()` shows `i:name` per
+tab (buffer number + tail), a `+` for modified buffers and a thin `│`
+divider between tabs; the single-tab buffer branch gets the same
+dividers. Verified in a real tmux capture: inactive tabs dim, the active
+tab is bold on a slightly lighter blue, dividers separate tabs.
+
+### TOC buffer named once
+
+The TOC statusline previously said `TOC: toc:file.md` — the word appeared
+twice. The `TOC: ` prefix is gone; the statusline now shows only
+` toc:<file>`, which is also what the buffer is named.
+
+### sc-im viewer: straight into Terminal mode, `q` and `ZZ`
+
+`tableview.lua` now defers `startinsert` (~60 ms) after `jobstart` with
+`term=true`, guarded on buffer validity and that the current window still
+shows the terminal buffer — `<leader>te` lands directly in
+`-- TERMINAL --`.
+
+In `~/.config/sc-im/scimrc` (outside this repo):
+
+- `nnoremap "q" ":q<cr>"` — quits when clean, refuses with
+  "File not saved since last change. Add '!' to force" when dirty
+  (sc-im has no y/n prompt at all);
+- `nnoremap "ZZ" ":x<cr>"` — save and quit.
+
+Mapping syntax matters: the rhs must be **non-recursive** with lowercase
+`<cr>`; a recursive `nmap` re-feeds the rhs chars through the normal-mode
+map table and errors with "recursive mapping". The scimrc file allows **no
+comments** — an inline `#` is a syntax error. Both paths verified in a
+tmux session: clean `q` quits and the table (with edits) reads back
+through the stub viewer; a dirty `q` refuses; `ZZ` saves, quits and the
+change persists on reopen.
+
+### Zellij scrollback editing with colors: baleia + `EditScrollback { ansi true }`
+
+- `baleia.nvim` added to `plugins.lua`, loaded **eagerly** (`lazy = false`)
+  — with `event = "VeryLazy"` its `BufReadPost *.dump` autocmd registered
+  only after the dump file was already read, so nothing was colorized.
+  `opts = { strip_ansi_codes = true }` plus a `BufReadPost *.dump`
+  autocmd and a `:BaleiaColorize` command. Pinned at
+  `14c279cc7241d97585f8000dfd7dcdbca9fb4458` (lazy-lock.json is
+  gitignored).
+- `zellij/config.kdl`: all three scrollback binds now pass
+  `ansi true` so zellij dumps the scrollback **with** ANSI codes, and
+  baleia turns those into real nvim highlights in the editor pane.
+
+KDL parsing trap: on zellij 0.46.0 **and** 0.46.1 an *inline* nested child
+block inside a bind (`bind "Alt E" { EditScrollback { ansi true; } }`)
+fails with "Failed to deserialize KDL node / valid node terminator" — for
+**any** child block written inline, even `EditScrollback { foo; }`, while
+the same shapes as *multi-line* blocks parse fine (the config's existing
+multi-line `Run "…" { background true }` binds always worked). So the
+three binds are written multi-line:
+
+```kdl
+bind "Alt E" {
+    EditScrollback {
+        ansi true
+    }
+}
+```
+
+Verified end to end in a tmux-zellij session: colored terminal output
+(`\033[31mRED\033[0m`, `\033[33mYELLOW-LINE`), `Alt E` opens the
+`EDITING SCROLLBACK` pane on `/tmp/<uuid>.dump`, baleia strips the escape
+sequences and colorizes (red text renders red, yellow yellow), `:wq`
+returns and zellij restores the pane. Note baleia **strips** the codes
+from the buffer; saving therefore writes a colorless file back, so after
+an edit-and-save the restored scrollback shows the edited text without
+colors — an inherent trade-off of editing the dump as text.
+
+### Tests
+
+- `tests/startup_config.py` gained four blocks: `<C-w>N`/`<C-w>P`
+  (existing target, edge creation both directions, split window on the
+  source tab surviving, count), tabline (highlight groups exist, divider
+  between tabs, `TabLineSel`/`TabLine` styling, `+` marker), tableview
+  (stub viewer opens in Terminal mode without manual `i`), baleia (ANSI
+  stripped, at least two colorized extmarks). The markdown TOC blocks
+  now also assert the statusline names the TOC exactly once (` toc:…`,
+  no `TOC: ` prefix).
+- `tests/markdown_toc.lua`: the two statusline checks updated to the new
+  single-naming contract (41 checks pass).
+- Full `tests/run.py`: **all 11 offline suites pass**.
+
+### Limitations
+
+- Saving the scrollback editor strips colors from the restored scrollback
+  (see above).
+- sc-im's dirty `q` refuses with a message rather than prompting; there
+  is no y/n prompt to be had in sc-im 0.8.3.
+- `<C-w>N`/`<C-w>P` move the buffer into the focused window of the target
+  tab; if the target tab has multiple windows the other windows keep
+  their buffers.

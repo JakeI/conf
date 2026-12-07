@@ -85,10 +85,11 @@ if tb then
   local format = sl.statusline()
   local rendered = vim.api.nvim_eval_statusline(format, { winid = win, maxwidth = 80 }).str
   vim.g.statusline_winid = nil
-  check("statusline: says TOC and the file",
-    rendered:match("TOC: toc:doc%.md") ~= nil, rendered)
+  check("statusline: shows the toc buffer name once",
+    rendered:match("^ toc:doc%.md") ~= nil
+      and rendered:match("TOC: ") == nil, rendered)
   local narrow = vim.api.nvim_eval_statusline(format, { winid = win, maxwidth = 12 }).str
-  check("statusline: TOC label survives truncation", narrow:match("^ TOC: ") ~= nil, narrow)
+  check("statusline: TOC label survives truncation", narrow:match("^ toc:") ~= nil, narrow)
 end
 
 -- -- <CR> jumps to the heading in the markdown buffer -------------------------

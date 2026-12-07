@@ -38,6 +38,12 @@ if vim.bo.filetype == "markdown" then
         < vim.api.nvim_win_get_position(source_win)[2], "TOC must open to the left")
       assert(not vim.wo[win].number and not vim.wo[win].relativenumber,
         "TOC must not show line numbers")
+      local sl = vim.api.nvim_win_call(win, function()
+        return require("statusline").statusline()
+      end)
+      assert(sl:find("toc:", 1, true), "TOC statusline lost the buffer name: " .. sl)
+      assert(not sl:find("TOC: ", 1, true),
+        "TOC statusline names the TOC twice: " .. sl)
     end
   end
   assert(vim.api.nvim_win_get_width(source_win)
@@ -281,3 +287,167 @@ with tempfile.TemporaryDirectory(prefix="aerial-startup-", dir="/tmp/opencode") 
         f"aerial startup:\n{result.stdout}{result.stderr}"
     )
     print("startup_config: aerial outline passed")
+
+# <C-w>N / <C-w>P: move the current buffer to the next/previous tab page,
+# creating one at the edges; a source tab whose only window moved collapses.
+# No "--" comments inside these blocks: the runner collapses newlines, so a
+# Lua line comment would swallow the whole script.
+TABMOVE_CHECK = r"""
+vim.schedule(function()
+  local ok, err = xpcall(function()
+    local function press(lhs)
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(lhs, true, false, true), "mx", false)
+    end
+    local function scratch(name)
+      local b = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(b, 0, -1, false, { name })
+      vim.api.nvim_buf_set_name(b, name)
+      return b
+    end
+    local a, b = scratch("bufA"), scratch("bufB")
+    vim.api.nvim_win_set_buf(0, a)
+    vim.cmd("tabnew")
+    vim.api.nvim_win_set_buf(0, b)
+    vim.cmd("tabprevious")
+    assert(vim.fn.tabpagenr() == 1 and vim.api.nvim_win_get_buf(0) == a, "test setup failed")
+    press("<C-w>N")
+    assert(#vim.api.nvim_list_tabpages() == 1,
+      "the emptied source tab should collapse when its only window moved")
+    assert(vim.api.nvim_win_get_buf(0) == a, "buffer A did not arrive in the next tab")
+    assert(#vim.fn.getbufinfo(b) == 1, "buffer B got lost by the move")
+    press("<C-w>P")
+    assert(#vim.api.nvim_list_tabpages() == 1 and vim.fn.tabpagenr() == 1
+      and vim.api.nvim_win_get_buf(0) == a,
+      "moving left from the first (collapsed to one) tab must recreate it before")
+    local c = scratch("bufC")
+    vim.cmd("vnew")
+    vim.api.nvim_win_set_buf(0, c)
+    vim.cmd("wincmd w")
+    assert(vim.api.nvim_win_get_buf(0) == a, "test setup failed (tab 1)")
+    press("<C-w>P")
+    assert(#vim.api.nvim_list_tabpages() == 2 and vim.fn.tabpagenr() == 1,
+      "moving left from the first tab must create a tab before it")
+    assert(vim.api.nvim_win_get_buf(0) == a, "buffer A did not move to the created tab")
+    vim.cmd("tabnext")
+    assert(vim.api.nvim_win_get_buf(0) == c, "the split-off window C did not survive the move")
+    vim.cmd("tabprevious")
+    press("2<C-w>N")
+    assert(#vim.api.nvim_list_tabpages() == 2 and vim.fn.tabpagenr() == 2
+      and vim.api.nvim_win_get_buf(0) == a,
+      "2<C-w>N did not create a tab after the last and move buffer A there")
+    vim.cmd("qa!")
+  end, debug.traceback)
+  if not ok then io.stderr:write(tostring(err)); vim.cmd("cquit") end
+end)
+"""
+result = subprocess.run(
+    ["nvim", "--headless", "-u", str(ROOT / "init.lua"), "-i", "NONE", "-n",
+     "--cmd", "let g:mathpreview_enabled = v:false",
+     "+lua " + TABMOVE_CHECK.replace("\n", " ")],
+    cwd=ROOT, text=True, capture_output=True, timeout=30,
+)
+assert result.returncode == 0, (
+    f"tab move:\n{result.stdout}{result.stderr}"
+)
+print("startup_config: C-w N/P tab move passed")
+
+TABLINE_CHECK = r"""
+vim.schedule(function()
+  local ok, err = xpcall(function()
+    for _, group in ipairs({ "TabLine", "TabLineSel", "TabLineFill" }) do
+      assert(vim.fn.hlexists(group) == 1, "colorscheme missing highlight group " .. group)
+    end
+    local M = require("statusline")
+    local function listed(name)
+      local b = vim.api.nvim_create_buf(true, false)
+      vim.api.nvim_buf_set_lines(b, 0, -1, false, { name })
+      vim.api.nvim_buf_set_name(b, name)
+      return b
+    end
+    local a, b = listed("alpha.txt"), listed("beta.txt")
+    vim.api.nvim_win_set_buf(0, a)
+    vim.cmd("tabnew")
+    vim.api.nvim_win_set_buf(0, b)
+    local tl = M.tabline()
+    assert(tl:find("│", 1, true), "tabs are not visually separated: " .. tl)
+    assert(tl:find("TabLineSel", 1, true) and tl:find("TabLine#", 1, true),
+      "tabline does not style active/inactive tabs: " .. tl)
+    assert(tl:find("beta.txt", 1, true), "tab name missing: " .. tl)
+    assert(tl:find("+", 1, true), "modified tab has no + marker: " .. tl)
+    vim.cmd("qa!")
+  end, debug.traceback)
+  if not ok then io.stderr:write(tostring(err)); vim.cmd("cquit") end
+end)
+"""
+result = subprocess.run(
+    ["nvim", "--headless", "-u", str(ROOT / "init.lua"), "-i", "NONE", "-n",
+     "--cmd", "let g:mathpreview_enabled = v:false",
+     "+lua " + TABLINE_CHECK.replace("\n", " ")],
+    cwd=ROOT, text=True, capture_output=True, timeout=30,
+)
+assert result.returncode == 0, (
+    f"tabline:\n{result.stdout}{result.stderr}"
+)
+print("startup_config: tabline styling passed")
+
+TABLEVIEW_INSERT_CHECK = r"""
+vim.schedule(function()
+  local ok, err = xpcall(function()
+    local tv = require("tableview")
+    tv.viewers.stub = {
+      bin = "sleep", desc = "stub viewer for tests",
+      argv = function(p) return { "sh", "-c", "sleep 30" } end,
+    }
+    vim.api.nvim_buf_set_lines(0, 0, -1, false,
+      { "| a | b |", "|---|---|", "| 1 | 2 |" })
+    vim.api.nvim_buf_set_option(0, "filetype", "markdown")
+    vim.defer_fn(function()
+      tv.open("stub")
+      vim.defer_fn(function()
+        assert(vim.fn.mode() == "t", "table viewer did not open in Terminal mode")
+        assert(vim.bo.buftype == "terminal", "table viewer is not a terminal buffer")
+        vim.cmd("qa!")
+      end, 400)
+    end, 200)
+  end, debug.traceback)
+  if not ok then io.stderr:write(tostring(err)); vim.cmd("cquit") end
+end)
+"""
+result = subprocess.run(
+    ["nvim", "--headless", "-u", str(ROOT / "init.lua"), "-i", "NONE", "-n",
+     "--cmd", "let g:mathpreview_enabled = v:false",
+     "+lua " + TABLEVIEW_INSERT_CHECK.replace("\n", " ")],
+    cwd=ROOT, text=True, capture_output=True, timeout=30,
+)
+assert result.returncode == 0, (
+    f"tableview terminal insert:\n{result.stdout}{result.stderr}"
+)
+print("startup_config: sc-im viewer opens in Terminal mode passed")
+
+BALEIA_CHECK = r"""
+vim.schedule(function()
+  local ok, err = xpcall(function()
+    local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+    assert(lines[1] == "green red", "ANSI codes were not stripped: " .. vim.inspect(lines))
+    local ns = vim.api.nvim_get_namespaces().BaleiaColors
+    assert(ns ~= nil, "baleia did not create its highlight namespace")
+    local marks = vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {})
+    assert(#marks >= 2, "baleia did not colorize the ANSI runs")
+    vim.cmd("qa!")
+  end, debug.traceback)
+  if not ok then io.stderr:write(tostring(err)); vim.cmd("cquit") end
+end)
+"""
+with tempfile.TemporaryDirectory(prefix="baleia-startup-", dir="/tmp/opencode") as tmp:
+    path = Path(tmp) / "scrollback.dump"
+    path.write_bytes(b"\x1b[32mgreen\x1b[0m \x1b[31mred\x1b[0m\n")
+    result = subprocess.run(
+        ["nvim", "--headless", "-u", str(ROOT / "init.lua"), "-i", "NONE", "-n",
+         "--cmd", "let g:mathpreview_enabled = v:false", str(path),
+         "+lua " + BALEIA_CHECK.replace("\n", " ")],
+        cwd=ROOT, text=True, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0, (
+        f"baleia:\n{result.stdout}{result.stderr}"
+    )
+    print("startup_config: baleia ANSI colorize passed")
