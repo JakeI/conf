@@ -1,6 +1,7 @@
 // tmux-style bindings. Requires Zellij >= 0.46.0 (native session actions,
 // background commands, prompts and Kitty graphics). See README.md.
 // Clear the defaults so Ctrl-b/h/n/o/p/q/s/t and lowercase Alt keys reach apps.
+paste_keys "Alt Shift v" "Shift Insert"
 keybinds clear-defaults=true {
     shared_among "normal" "scroll" "search" {
         bind "Ctrl Space" { SwitchToMode "Tmux"; }
