@@ -37,6 +37,11 @@ hi Search       guibg=#ffff7d     guifg=#000000
 hi SpecialKey   guifg=yellowgreen
 hi StatusLine   guibg=#102030     guifg=grey70    gui=none
 hi StatusLineNC guibg=#203040     guifg=grey50    gui=none
+" tabline: same palette as the statusline — inactive tabs dim on the dark
+" strip, the active tab lighter and bold, thin dividers between them
+hi TabLineFill  guibg=#102030     guifg=grey40    gui=none
+hi TabLine      guibg=#102030     guifg=grey50    gui=none
+hi TabLineSel   guibg=#203040     guifg=grey90    gui=bold
 hi Title        guifg=indianred
 hi Visual       gui=none          guifg=white     guibg=#D04040
 hi WarningMsg   guifg=salmon

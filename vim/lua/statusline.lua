@@ -92,7 +92,7 @@ function M.statusline()
   -- TOC sidebars (lua/markdown_toc.lua): show what it is and whose TOC it is
   if vim.b[buf].markdown_toc then
     local name = vim.api.nvim_buf_get_name(buf):match("[^/]+$") or "[No Name]"
-    return "%#StatusLine# TOC: %<" .. escape(name) .. " "
+    return "%#StatusLine# %<" .. escape(name) .. " "
   end
   local ft = vim.bo[buf].filetype
   local mode = modes[vim.fn.mode()] or vim.fn.mode():upper()
@@ -137,9 +137,15 @@ function M.tabline()
         if ft ~= "netrw" then name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(b), ":t") break end
       end
       if name == "" then name = "[No Name]" end
+      local modified = false
+      for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+        if vim.bo[vim.api.nvim_win_get_buf(win)].modified then modified = true break end
+      end
       local hl = cur and "%#TabLineSel#" or "%#TabLine#"
       s[#s + 1] = "%" .. i .. "T" .. hl .. " " .. i .. ":" .. escape(name)
-      s[#s + 1] = "%T"
+      if modified then s[#s + 1] = "+" end
+      s[#s + 1] = " %T"
+      if i < #tabs then s[#s + 1] = "%#TabLineFill#│" end
     end
     s[#s + 1] = "%#TabLineFill#%=%#TabLine# " .. #tabs .. " tabs"
     return table.concat(s)
@@ -154,6 +160,7 @@ function M.tabline()
       if n <= 15 then
         local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":t")
         if name == "" then name = "[No Name]" end
+        if n > 1 then s[#s + 1] = "%#TabLineFill#│" end
         local hl = (buf == cur) and "%#TabLineSel#" or "%#TabLine#"
         s[#s + 1] = hl .. " " .. buf .. ":" .. escape(name)
         if vim.bo[buf].modified then s[#s + 1] = " ⚡" end

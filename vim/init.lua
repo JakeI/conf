@@ -343,8 +343,35 @@ for _, m in ipairs({
 }) do
   vim.keymap.set(m[1], m[2], m[3], { desc = m[4], silent = true })
 end
-vim.keymap.set("n", "<C-w>N", "<Cmd>tabmove +1<CR>", { desc = "move tab right" })
-vim.keymap.set("n", "<C-w>P", "<Cmd>tabmove -1<CR>", { desc = "move tab left" })
+-- move the current buffer to the next (dir=1) / previous (dir=-1) tab page,
+-- creating one at the edge when needed (count moves that many places). The
+-- buffer takes over the focused window of the target tab; the source window
+-- is closed afterwards (closing its tab when it was that tab's only window).
+local function move_buf_to_tab(dir)
+  local buf = vim.api.nvim_win_get_buf(0)
+  local source_win = vim.api.nvim_get_current_win()
+  local target = vim.fn.tabpagenr() + dir * vim.v.count1
+  local scratch
+  if target < 1 then
+    vim.cmd("0tabnew") -- new tab before the first
+    scratch = vim.api.nvim_win_get_buf(0)
+  elseif target > vim.fn.tabpagenr("$") then
+    vim.cmd("$tabnew") -- new tab after the last
+    scratch = vim.api.nvim_win_get_buf(0)
+  else
+    vim.cmd("tabnext " .. target)
+  end
+  vim.api.nvim_win_set_buf(0, buf)
+  if scratch then pcall(vim.api.nvim_buf_delete, scratch, {}) end -- drop tabnew's [No Name]
+  local dest_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_set_current_win(source_win)
+  vim.api.nvim_win_close(source_win, false)
+  if vim.api.nvim_win_is_valid(dest_win) then -- focus follows the buffer
+    vim.api.nvim_set_current_win(dest_win)
+  end
+end
+vim.keymap.set("n", "<C-w>N", function() move_buf_to_tab(1) end, { desc = "move buffer to next tab" })
+vim.keymap.set("n", "<C-w>P", function() move_buf_to_tab(-1) end, { desc = "move buffer to previous tab" })
 vim.keymap.set({ "n", "t" }, "<C-w>-", "<C-\\><C-n><Cmd>split<CR>", { desc = "split window" })
 vim.keymap.set({ "n", "t" }, "<C-w>|", "<C-\\><C-n><Cmd>vsplit<CR>", { desc = "vertical split" })
 vim.keymap.set("n", "<C-w><C-j>", "<Cmd>resize -10<CR>",  { desc = "shrink height" })
