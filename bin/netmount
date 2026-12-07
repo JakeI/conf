@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# netmount - mount/unmount KIT-IRS Windows network shares.
+# Every share is mounted on the Windows side via net.exe and, unless
+# suppressed with -n/--no-cifs, additionally via CIFS (mount.cifs) under
+# /val/<drive> on the Linux side.
+# CIFS authentication uses a simple credentials file (default
+# ~/.config/netmount/creds, chmod 600) containing username/domain/password.
+
+MOUNT_BASE=/val
+MOUNT_CIFS=/usr/sbin/mount.cifs
+UMOUNT=/usr/bin/umount
+MKDIR=/usr/bin/mkdir
+CREDS_FILE="${NETMOUNT_CREDS:-$HOME/.config/netmount/creds}"
+
+# drive|unc-path
+SHARES=(
+    "N|\\\\irs-srv-archiv.irs.kit.edu\\applications\$"
+    "O|\\\\irs-srv-archiv.irs.kit.edu\\edv_support\$"
+    "F|\\\\irs-fs.irs.kit.edu\\rus\\Projekte"
+    "L|\\\\irs-fs.irs.kit.edu\\lehre\\rus"
+    "A|\\\\irs-fs.irs.kit.edu\\rus\\intern"
+    "B|\\\\irs-srv-daten.irs.kit.edu\\bibliothek\$"
+    "G|\\\\irs-srv-daten.irs.kit.edu\\gruppen\$"
+    "S|\\\\irs-srv-daten.irs.kit.edu\\studierende\$"
+    "W|\\\\irs-nas.irs.kit.edu\\IRS-Archivdaten\\Archiv_Lehre"
+    "T|\\\\irs-fs.irs.kit.edu\\transfer"
+    "R|\\\\irs-srv-daten.irs.kit.edu\\doktoranden\$"
+)
+
+usage() {
+    cat <<EOF
+netmount - mount/unmount KIT-IRS network shares (net.exe + CIFS)
+
+Usage:
+  netmount                interactive fzf selection, mounts the chosen share
+                          on the Windows side (net.exe) and as a CIFS mount
+                          under /val/<drive> on the Linux side
+  netmount done           unmount every share from the list that is currently
+                          mounted (CIFS mount and net.exe mapping)
+  netmount setup          one-time: create the credentials file (if missing),
+                          install a scoped sudoers rule (NOPASSWD for
+                          mount.cifs/umount/mkdir under /val) and create the
+                          /val/<drive> mountpoints
+  netmount -n             like plain netmount, but skip the Linux CIFS mount
+  netmount --no-cifs      same as -n
+  netmount done -n        unmount only the net.exe mappings, leave CIFS alone
+  netmount -h             show this help
+  netmount --help         show this help
+  netmount -?             show this help
+  netmount help           show this help
+
+Credentials file: $CREDS_FILE (override with \$NETMOUNT_CREDS)
+  Must contain three lines:
+      username=<your Windows login name>
+      domain=KIT
+      password=<your Windows password>
+  File permissions must be 600 (owner-only). It is created by
+  'netmount setup' if it does not exist - just fill in the password.
+EOF
+}
+
+is_mounted() {  # drive letter (e.g. N)
+    net.exe use "${1}:" >/dev/null 2>&1
+}
+
+cifs_target() { # drive letter -> e.g. /val/l
+    echo "$MOUNT_BASE/$(tr 'A-Z' 'a-z' <<<"$1")"
+}
+
+cifs_is_mounted() { # drive letter
+    mountpoint -q "$(cifs_target "$1")"
+}
+
+cifs_mount() { # drive|unc
+    local drive="${1%%|*}" unc="${1#*|}"
+    local target cifs_unc opts
+    target=$(cifs_target "$drive")
+    cifs_unc="${unc//\\/\/}"          # \\server\share\path -> //server/share/path
+
+    if cifs_is_mounted "$drive"; then
+        echo "$drive: CIFS already mounted at $target"
+        return 0
+    fi
+
+    if [[ ! -f "$CREDS_FILE" ]]; then
+        echo "$drive: no credentials file at $CREDS_FILE - run 'netmount setup'" >&2
+        return 1
+    fi
+    if [[ $(stat -c "%a" "$CREDS_FILE") != 600 ]]; then
+        echo "$drive: WARNING: $CREDS_FILE is not 600, fixing permissions" >&2
+        chmod 600 "$CREDS_FILE"
+    fi
+
+    opts="credentials=$CREDS_FILE,uid=$(id -u),gid=$(id -g),vers=3.1.1"
+
+    sudo "$MKDIR" -p "$target"
+    echo "Mounting CIFS $cifs_unc at $target ..."
+    if sudo "$MOUNT_CIFS" "$cifs_unc" "$target" -o "$opts"; then
+        echo "$drive: CIFS mounted at $target"
+    else
+        echo "$drive: WARNING: CIFS mount failed (check username/password in $CREDS_FILE)" >&2
+        return 1
+    fi
+}
+
+cifs_unmount() { # drive letter
+    local target
+    target=$(cifs_target "$1")
+    if ! cifs_is_mounted "$1"; then
+        return 0
+    fi
+    echo "Unmounting CIFS $target ..."
+    if sudo "$UMOUNT" "$target"; then
+        echo "$1: CIFS unmounted."
+    else
+        echo "$1: WARNING: failed to unmount $target" >&2
+        return 1
+    fi
+}
+
+mount_share() { # drive|unc
+    local drive="${1%%|*}" unc="${1#*|}"
+    if is_mounted "$drive"; then
+        echo "$drive: is already mounted on the Windows side ($unc)"
+    else
+        echo "Mounting $drive: -> $unc (net.exe) ..."
+        if net.exe use "${drive}:" "$unc" /persistent:no; then
+            echo "$drive: mounted on the Windows side."
+        else
+            echo "$drive: FAILED to mount $unc" >&2
+            return 1
+        fi
+    fi
+    (( NO_CIFS )) || cifs_mount "$1"
+}
+
+do_fzf() {
+    command -v fzf >/dev/null 2>&1 || { echo "fzf not found" >&2; exit 1; }
+
+    local selection
+    selection=$(printf '%s\n' "${SHARES[@]}" |
+        awk -F'|' '{ printf "%s:  %s\n", $1, substr($0, index($0,"|")+1) }' |
+        fzf --prompt='Mount share> ' --height=~40% --reverse) || exit 0
+
+    mount_share "${selection%%:*}|${selection#*:  }"
+}
+
+do_done() {
+    local any=0
+    for entry in "${SHARES[@]}"; do
+        local drive="${entry%%|*}" unc="${entry#*|}"
+        local mounted_cifs=0 mounted_win=0
+        if (( ! NO_CIFS )) && cifs_is_mounted "$drive"; then mounted_cifs=1; fi
+        is_mounted "$drive" && mounted_win=1
+        if (( ! mounted_cifs && ! mounted_win )); then
+            continue
+        fi
+        any=1
+        echo "--- $drive: ($unc)"
+        (( mounted_cifs )) && cifs_unmount "$drive"
+        if (( mounted_win )); then
+            echo "Deleting net.exe mapping $drive: ..."
+            if net.exe use "${drive}:" /delete /y; then
+                echo "$drive: unmounted."
+            else
+                echo "$drive: FAILED to unmount net.exe mapping" >&2
+            fi
+        fi
+    done
+    if (( ! any )); then
+        echo "None of the known shares is currently mounted."
+    fi
+}
+
+do_setup() {
+    if [[ ! -e "$CREDS_FILE" ]]; then
+        mkdir -p "$(dirname "$CREDS_FILE")"
+        ( umask 077; printf 'username=%s\ndomain=KIT\npassword=\n' "$(id -un)" > "$CREDS_FILE" )
+        chmod 600 "$CREDS_FILE"
+        echo "Created $CREDS_FILE - fill in your Windows password now:"
+        echo "  nano $CREDS_FILE"
+    else
+        echo "Credentials file already exists at $CREDS_FILE (not touched)."
+    fi
+
+    local rule
+    rule="$(id -un) ALL=(root) NOPASSWD: $MOUNT_CIFS, $UMOUNT $MOUNT_BASE/*, $MKDIR $MOUNT_BASE/*"
+    echo "Installing sudoers rule:"
+    echo "  $rule"
+    echo "$rule" | sudo tee /etc/sudoers.d/netmount >/dev/null
+    sudo chmod 440 /etc/sudoers.d/netmount
+    if ! sudo visudo -cf /etc/sudoers.d/netmount; then
+        echo "WARNING: sudoers validation failed, removing the file" >&2
+        sudo rm -f /etc/sudoers.d/netmount
+        exit 1
+    fi
+
+    echo "Creating mountpoints under $MOUNT_BASE ..."
+    local entry drive
+    for entry in "${SHARES[@]}"; do
+        drive="${entry%%|*}"
+        sudo "$MKDIR" -p "$(cifs_target "$drive")"
+    done
+    echo "Done."
+}
+
+NO_CIFS=0
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        -n|--no-cifs) NO_CIFS=1 ;;
+        *)            args+=("$arg") ;;
+    esac
+done
+
+case "${args[0]:-}" in
+    ""|none)           do_fzf ;;
+    done)              do_done ;;
+    setup)             do_setup ;;
+    -h|--help|-?|help) usage ;;
+    *)
+        echo "Unknown option: ${args[0]}" >&2
+        usage >&2
+        exit 1
+        ;;
+esac

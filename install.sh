@@ -28,6 +28,7 @@ ln bin/mount-val                     $HOME/bin/mount-val
 ln bin/ka-temperature                $HOME/bin/ka-temperature
 ln bin/köln-wetter                   $HOME/bin/köln-wetter
 ln bin/opencode-profile              $HOME/bin/opencode-profile
+ln bin/netmount                      $HOME/bin/netmount
 ln desktop/photos.ansel.app.desktop  $HOME/.local/share/applications/photos.ansel.app.desktop
 ln desktop/feh.desktop               $HOME/.local/share/applications/feh.desktop
 ln pandoc                            $HOME/.pandoc

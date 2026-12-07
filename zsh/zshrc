@@ -323,12 +323,26 @@ alias b="batcat-extended"
 #  open in default viewer {{{
 if [ "$USER" = "dm5635" ]
 then
-    function path2dos () { 
+    function val2netdrive () {
+	# /val/<drive>/... (CIFS mounts created by 'netmount') ->
+	# /mnt/<drive>/..., so path2dos maps them to <Drive>:\...
+	# Only rewrites when the single-letter dir is really a mountpoint.
+	local p
+	while IFS= read -r p; do
+	    if [[ "$p" =~ '^/val/([a-z])(/.*)?$' ]] && mountpoint -q "/val/${match[1]}"; then
+		# trailing slash so path2dos' /mnt/<drive>/ rule also matches
+		# the bare drive root (/val/l -> L:\)
+		p="/mnt/${match[1]}${match[2]:-/}"
+	    fi
+	    print -r -- "$p"
+	done
+    }
+    function path2dos () {
 	cat | \
 	    sed 's!^/val/!/mnt/d/val/!' | \
-	    sed 's!^/mnt/\([a-z]\)/!\U\1\E:\\!;s!/!\\!g;' 
+	    sed 's!^/mnt/\([a-z]\)/!\U\1\E:\\!;s!/!\\!g;'
     }
-    function og () { for arg in "$@"; do explorer.exe `realpath "$arg" | path2dos`; done }
+    function og () { for arg in "$@"; do explorer.exe `realpath "$arg" | val2netdrive | path2dos`; done }
 else
     function og () { for arg in "$@"; do xdg-open "$arg"; done }
 fi
