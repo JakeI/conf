@@ -338,6 +338,9 @@ return {
     "dhruvasagar/vim-table-mode",
     ft = "markdown",
     cmd = { "TableModeEnable", "TableModeToggle", "TableModeRealign" },
+    keys = {
+      { "<leader>tm", "<Cmd>TableModeToggle<CR>", desc = "toggle table mode" },
+    },
     init = function()
       vim.g.table_mode_disable_mappings = 0
       vim.g.table_mode_syntax = 1
@@ -378,6 +381,67 @@ return {
         { "<leader>tp", "<Cmd>TableModePipeTable<CR>", "format pipe table" },
         { "<leader>tr", "<Cmd>TableModeRealign<CR>", "realign table" },
       })
+      -- toggle, on the <leader>t table group (replaces the plugin's bare
+      -- global <Leader>tm map, which has no description)
+      vim.keymap.set("n", "<leader>tm", "<Cmd>TableModeToggle<CR>",
+        { desc = "toggle table mode" })
+      -- the plugin maps its <Plug> targets with plain nmap, so which-key falls
+      -- back to the rhs as label and shows e.g. "table-mode-realign)". Re-map
+      -- the same targets with real descriptions after every enable (runs after
+      -- the plugin's own s:ToggleMapping, and the plugin's s:UnMap still finds
+      -- our maps when the mode is disabled again).
+      vim.api.nvim_create_autocmd("User", {
+        group = vim.api.nvim_create_augroup("TableModeMapDesc", { clear = true }),
+        pattern = "TableModeEnabled",
+        callback = function()
+          local function map(modes, lhs, rhs, desc)
+            if lhs and lhs ~= "" then
+              vim.keymap.set(modes, lhs, rhs,
+                { buffer = true, silent = true, desc = desc })
+            end
+          end
+          local g = vim.g
+          map("n", g.table_mode_realign_map, "<Plug>(table-mode-realign)", "realign table")
+          map("n", g.table_mode_delete_row_map, "<Plug>(table-mode-delete-row)", "delete table row")
+          map("n", g.table_mode_delete_column_map, "<Plug>(table-mode-delete-column)", "delete table column")
+          map("n", g.table_mode_insert_column_before_map,
+            "<Plug>(table-mode-insert-column-before)", "insert column before")
+          map("n", g.table_mode_insert_column_after_map,
+            "<Plug>(table-mode-insert-column-after)", "insert column after")
+          map("n", g.table_mode_add_formula_map, "<Plug>(table-mode-add-formula)", "add formula row")
+          map("n", g.table_mode_eval_formula_map, "<Plug>(table-mode-eval-formula)", "evaluate formula")
+          map("n", g.table_mode_echo_cell_map, "<Plug>(table-mode-echo-cell)", "echo cell value")
+          map("n", g.table_mode_sort_map, "<Plug>(table-mode-sort)", "sort table")
+          map("n", g.table_mode_motion_up_map, "<Plug>(table-mode-motion-up)", "cell motion up")
+          map("n", g.table_mode_motion_down_map, "<Plug>(table-mode-motion-down)", "cell motion down")
+          map("n", g.table_mode_motion_left_map, "<Plug>(table-mode-motion-left)", "cell motion left")
+          map("n", g.table_mode_motion_right_map, "<Plug>(table-mode-motion-right)", "cell motion right")
+          map({ "o", "x" }, g.table_mode_cell_text_object_a_map,
+            "<Plug>(table-mode-cell-text-object-a)", "outer cell")
+          map({ "o", "x" }, g.table_mode_cell_text_object_i_map,
+            "<Plug>(table-mode-cell-text-object-i)", "inner cell")
+          map("i", g.table_mode_separator_map, "<Plug>(table-mode-tableize)", "next table cell")
+          map({ "n", "x" }, g.table_mode_tableize_map, "<Plug>(table-mode-tableize)", "tableize lines")
+          map("x", g.table_mode_tableize_d_map, "<Plug>(table-mode-tableize-delimiter)",
+            "tableize by delimiter")
+        end,
+      })
+      -- table-mode enables per buffer; markdown buffers start with it on
+      local function enable(buf)
+        vim.api.nvim_buf_call(buf, function()
+          if not vim.b.table_mode_active then vim.cmd("TableModeEnable") end
+        end)
+      end
+      vim.api.nvim_create_autocmd("FileType", {
+        group = vim.api.nvim_create_augroup("TableModeAutoEnable", { clear = true }),
+        pattern = "markdown",
+        callback = function(args) enable(args.buf) end,
+      })
+      for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].filetype == "markdown" then
+          enable(buf)
+        end
+      end
     end,
   },
   {

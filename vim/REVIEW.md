@@ -1160,6 +1160,41 @@ and the value, surrounding text untouched. Regression test in
 Note sc-im itself serializes numbers with two decimals (`3` comes back
 `3.00`) — that is sc-im's own `.tab` output, not the round trip.
 
+### Markdown tables rendered like table-mode realign
+
+Round-tripped tables now match what table-mode realign writes (chosen
+over the fixed `|---|---|` compact style, since table-mode realigns
+markdown tables on its own and would rewrite anything else): cells
+padded per column alignment (left/right/center from the `:`, `:` colons),
+separator dashes filling the whole cell width (`|-------|-------|`), colons
+at the cell edges (`|:------|------:|`). For one-character columns this is
+the familiar `| a | b |` / `|---|---|`. Columns added in the viewer get a
+plain left-aligned `---` column. Verified end to end through sc-im
+(existing cell edit + new column): the buffer shows the realign format
+and table-mode's auto-align leaves it unchanged.
+
+### Table mode on by default, `<leader>tm` toggle, clean which-key labels
+
+- Table mode now enables itself for every markdown buffer (buffer-local,
+  like a manual `:TableModeEnable`; non-markdown buffers unaffected).
+  Cost is negligible; the visible behavior changes are table-mode's
+  normal ones: `<Bar>` in insert mode jumps to the next table cell, the
+  `<up>/<down>/<left>/<right>` cell motions, `a<Bar>`/`i<Bar>` cell text
+  objects and auto-align on CursorHold/InsertLeave — also inside code
+  fences, since table-mode matches pipe lines anywhere in the buffer.
+- `<leader>tm` toggles table mode (lazy `keys` stub, so it works before
+  the plugin loads; replaces the plugin's undescribed global
+  `<Leader>tm` map).
+- The `)` labels in the which-key menu are gone: table-mode maps its
+  `<Plug>` targets with plain `nmap`, so which-key derived labels from
+  the rhs (`table-mode-sort)`). A `User TableModeEnabled` autocmd now
+  re-maps every plugin key with the same `<Plug>` target plus a real
+  description (realign, sort, echo cell, delete/insert row+column,
+  formulas, motions, cell text objects, tableize, insert-mode `|`). It
+  must be registered *before* the auto-enable in `config()` — the first
+  `TableModeEnable` fires during config, and an autocmd registered after
+  the loop misses it (only a second enable would apply the descs).
+
 ### Limitations
 
 - Saving the scrollback editor strips colors from the restored scrollback

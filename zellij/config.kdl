@@ -40,6 +40,7 @@ keybinds clear-defaults=true {
         bind "|" "%" { NewPane "Right"; SwitchToMode "Normal"; }
         bind "-" "\"" { NewPane "Down"; SwitchToMode "Normal"; }
         bind "c" { NewTab; SwitchToMode "Normal"; }
+        bind "y" { CopyLastCommandOutput; SwitchToMode "Normal"; }
         bind "e" {
             EditScrollback {
                 ansi true
@@ -228,6 +229,7 @@ copy_clipboard "system"
 copy_on_select true
 scrollback_editor "nvim"
 scroll_buffer_size 100000
+scroll_mode_sync false
 
 plugins {
     // Replace only the compact bar, keeping the built-in compact/swap layouts.

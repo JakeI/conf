@@ -75,30 +75,50 @@ local function parse_md(lines)
 end
 
 local function render_md(rows, sep)
-  -- columns can be added in the viewer: widen past the separator row's width
+  -- Match what table-mode realign produces (the plugin realigns markdown
+  -- tables on its own, so anything else gets rewritten anyway): cells padded
+  -- per column alignment, separator dashes filling the whole cell width,
+  -- alignment colons kept at the cell edges. Columns added in the viewer get
+  -- a plain left-aligned --- column.
   local n = #sep
   for _, r in ipairs(rows) do n = math.max(n, #r) end
-  local widths = {}
+  local widths, aligns = {}, {}
   for i = 1, n do
-    widths[i] = sep[i] and #sep[i] or 3
+    widths[i] = 0
     for _, r in ipairs(rows) do
-      if r[i] then widths[i] = math.max(widths[i], #r[i]) end
+      if r[i] then widths[i] = math.max(widths[i], vim.fn.strdisplaywidth(r[i])) end
     end
+    if widths[i] < 1 then widths[i] = 1 end
+    local s = sep[i] or ""
+    local left = s:sub(1, 1) == ":"
+    local right = s:sub(-1) == ":"
+    aligns[i] = left and right and "center" or (right and "right" or "left")
+  end
+  local function pad(s, i)
+    local filler = widths[i] - vim.fn.strdisplaywidth(s)
+    if filler <= 0 then return s end
+    if aligns[i] == "right" then return string.rep(" ", filler) .. s end
+    if aligns[i] == "center" then
+      local l = math.floor(filler / 2)
+      return string.rep(" ", l) .. s .. string.rep(" ", filler - l)
+    end
+    return s .. string.rep(" ", filler)
   end
   local out = {}
   for _, r in ipairs(rows) do
     local cells = {}
-    for i = 1, n do
-      cells[i] = (r[i] or "") .. string.rep(" ", widths[i] - #(r[i] or ""))
-    end
+    for i = 1, n do cells[i] = pad(r[i] or "", i) end
     out[#out + 1] = "| " .. table.concat(cells, " | ") .. " |"
   end
   local sepcells = {}
   for i = 1, n do
-    local s = sep[i] or "---" -- columns added in the viewer get a plain --- column
-    sepcells[i] = s .. string.rep("-", widths[i] - #s)
+    local s = sep[i] or "---"
+    local left = s:sub(1, 1) == ":"
+    local right = s:sub(-1) == ":"
+    local dashes = math.max(widths[i] + 2 - (left and 1 or 0) - (right and 1 or 0), 1)
+    sepcells[i] = (left and ":" or "") .. string.rep("-", dashes) .. (right and ":" or "")
   end
-  table.insert(out, 2, "| " .. table.concat(sepcells, " | ") .. " |")
+  table.insert(out, 2, "|" .. table.concat(sepcells, "|") .. "|")
   return out
 end
 

@@ -468,14 +468,27 @@ vim.schedule(function()
     rows[2][3] = "42"
     local lines = t.render(rows)
     assert(lines[1] == "| fruit | count | note |", "header: " .. lines[1])
-    assert(lines[2] == "| ----- | ----- | ---- |",
-      "added column needs its own separator: " .. lines[2])
+    assert(lines[2] == "|-------|-------|------|",
+      "separator must fill the column width: " .. lines[2])
     assert(lines[3] == "| apple | 3     | 42   |", "value row: " .. lines[3])
     assert(lines[4] == "| pear  | 5     |      |",
       "rows without the new cell are padded: " .. lines[4])
     local plain = t.render({ { "a", "b" }, { "c", "d" } })
-    assert(plain[1] == "| a     | b     |" and plain[2] == "| ----- | ----- |",
-      "two-column table changed: " .. vim.inspect(plain))
+    assert(plain[1] == "| a | b |" and plain[2] == "|---|---|",
+      "compact table round trip changed: " .. vim.inspect(plain))
+    vim.api.nvim_buf_set_lines(0, 0, -1, false,
+      { "| a | b |", "|:--|--:|", "| 1 | 2 |" })
+    local t2 = require("tableview").detect(0, 1)
+    local out = t2.render(t2.rows)
+    assert(out[1] == "| a | b |" and out[2] == "|:--|--:|",
+      "alignment colons must survive: " .. vim.inspect(out))
+    vim.api.nvim_buf_set_lines(0, 0, -1, false,
+      { "| fruit | count |", "|:--|--:|", "| a | 3.00 |" })
+    local t3 = require("tableview").detect(0, 1)
+    local out3 = t3.render(t3.rows)
+    assert(out3[1] == "| fruit | count |", "header kept: " .. out3[1])
+    assert(out3[2] == "|:------|------:|", "realign-style separator: " .. out3[2])
+    assert(out3[3] == "| a     |  3.00 |", "right-aligned cell padding: " .. out3[3])
     vim.cmd("qa!")
   end, debug.traceback)
   if not ok then io.stderr:write(tostring(err)); vim.cmd("cquit") end
