@@ -27,7 +27,11 @@ keybinds clear-defaults=true {
             }
         }
         bind "Alt C" { Copy; }
-        bind "Alt E" { EditScrollback; }
+        bind "Alt E" {
+            EditScrollback {
+                ansi true
+            }
+        }
     }
     tmux {
         bind "Esc" "Enter" "Ctrl c" { SwitchToMode "Normal"; }
@@ -36,7 +40,11 @@ keybinds clear-defaults=true {
         bind "|" "%" { NewPane "Right"; SwitchToMode "Normal"; }
         bind "-" "\"" { NewPane "Down"; SwitchToMode "Normal"; }
         bind "c" { NewTab; SwitchToMode "Normal"; }
-        bind "e" { EditScrollback; }
+        bind "e" {
+            EditScrollback {
+                ansi true
+            }
+        }
         bind "n" { GoToNextTab; SwitchToMode "Normal"; }
         bind "p" { GoToPreviousTab; SwitchToMode "Normal"; }
         bind "l" { ToggleTab; SwitchToMode "Normal"; }
@@ -162,7 +170,12 @@ keybinds clear-defaults=true {
         bind "G" "End" { ScrollToBottom; }
         bind "/" { SwitchToMode "EnterSearch"; SearchInput 0; }
         bind "y" { Copy; ScrollToBottom; SwitchToMode "Normal"; }
-        bind "e" { EditScrollback; SwitchToMode "Normal"; }
+        bind "e" {
+            EditScrollback {
+                ansi true
+            }
+            SwitchToMode "Normal";
+        }
     }
     search {
         bind "n" { Search "down"; }
