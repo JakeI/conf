@@ -186,6 +186,17 @@ return {
         { "zu",        group = "undo zg/zw" },
         { "]d",        desc = "next lsp diagnostic (when LSP is running)" },
         { "[d",        desc = "previous lsp diagnostic (when LSP is running)" },
+        -- virtual descriptions for plugin keymaps without one (the popup would
+        -- otherwise show the raw <Plug> rhs or a bare "+N keymaps" count).
+        -- Display-only: they never change what a key does.
+        { "gr",  group = "LSP actions", mode = { "n", "x" } },
+        { "%",   desc = "jump to matching item", mode = { "n", "x" } },
+        { "g%",  desc = "jump to matching item backwards", mode = { "n", "x" } },
+        { "[%",  desc = "previous open group", mode = { "n", "x" } },
+        { "]%",  desc = "next close group", mode = { "n", "x" } },
+        { "a%",  desc = "around matching item", mode = { "x", "o" } },
+        { "gN",  desc = "renumber list selection", mode = "x" },
+        { "gx",  desc = "open URL/path under cursor", mode = "x" },
       })
     end,
   },
@@ -230,7 +241,12 @@ return {
   -- EasyAlign (ga, same custom delimiters as before)
   {
     "junegunn/vim-easy-align",
-    keys = { "ga", { "ga", mode = "x" } },
+    -- desc on the lazy keys stubs: before the plugin loads, lazy creates
+    -- buffer-local stub maps without descriptions (bare rows in which-key)
+    keys = {
+      { "ga", desc = "align selection" },
+      { "ga", mode = "x", desc = "align selection" },
+    },
     init = function()
       vim.g.easy_align_delimiters = {
         [">"] = { pattern = ">>\\|=>\\|>" },

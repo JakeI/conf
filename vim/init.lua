@@ -296,7 +296,7 @@ vim.api.nvim_create_autocmd("FileType", {
 -- =============================================================================
 
 -- leader: don't move on space
-vim.keymap.set({ "n", "v" }, "<Space>", "<Nop>")
+vim.keymap.set({ "n", "v" }, "<Space>", "<Nop>", { desc = "leader prefix" })
 
 -- quickly reload this config
 vim.keymap.set("n", "<leader>cl", "<Cmd>source $MYVIMRC<CR>", { desc = "reload configuration [:source $MYVIMRC]" })
