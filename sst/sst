@@ -45,6 +45,7 @@ DEFAULT_MODEL = "whisper-1"
 DEFAULT_KEY_FILE = Path.home() / ".config" / "transcriber" / "kit-api-key"
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_MAX_SPEAKERS = 8
+DEFAULT_DIARIZE_WITH = "torch,transformers==5.23.0,scipy"
 DEFAULT_WINDOW = 300.0
 
 # Speaker turns closer together than this, and of the same speaker, are
@@ -381,7 +382,7 @@ def run_diarization(wav_path: Path, max_speakers: int) -> dict:
     uv = shutil.which("uv") or shutil.which(str(Path.home() / ".local" / "bin" / "uv"))
     if not uv:
         raise SstError("uv is required for diarization but was not found on PATH.")
-    with_spec = os.environ.get("SST_DIARIZE_WITH", "torch,transformers==5.23.0")
+    with_spec = os.environ.get("SST_DIARIZE_WITH", DEFAULT_DIARIZE_WITH)
     cmd = [uv, "run", "--no-project", "--python", "3.12"]
     for spec in with_spec.split(","):
         if spec.strip():

@@ -282,3 +282,13 @@ class CliTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DiarizeEnv(unittest.TestCase):
+    def test_default_diarize_with_includes_scipy(self):
+        # transformers imports scipy at load time; without it in the uv env
+        # Python falls back to an incompatible system scipy (real failure
+        # seen on first real run). Guard the default spec.
+        self.assertIn("scipy", sst.DEFAULT_DIARIZE_WITH)
+        self.assertIn("torch", sst.DEFAULT_DIARIZE_WITH)
+        self.assertIn("transformers==", sst.DEFAULT_DIARIZE_WITH)

@@ -57,7 +57,7 @@ Without either, the transcript is one untimed blob (fine for `txt`/`json`).
 ### Diarization environment
 
 `--diarize` re-executes `sst_diarize.py` via
-`uv run --no-project --python 3.12 --with torch --with transformers==5.23.0 sst_diarize.py …`
+`uv run --no-project --python 3.12 --with torch --with transformers==5.23.0 --with scipy sst_diarize.py …`
 (all stdlib in the main process; heavy imports only in the worker). The uv
 cache makes this lazy and cheap after the first run. Override the extra specs
 with `SST_DIARIZE_WITH` if needed.
