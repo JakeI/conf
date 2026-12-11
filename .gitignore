@@ -25,3 +25,4 @@ tenpo/target/*
 comp/*.warning
 *.uuid
 vim/lazy-lock.json
+.serena/*
