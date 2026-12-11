@@ -844,6 +844,44 @@ do
   vim.notify = real_notify
 end
 
+-- -- selection range: forward AND backward selections (the marker must cover
+-- -- exactly the selected bytes in both directions) -----------------------------
+do
+  local function gl(buf)
+    return function(row)
+      return vim.api.nvim_buf_get_lines(buf, row - 1, row, true)[1] or ""
+    end
+  end
+  local b1 = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(b1, 0, -1, true, { "word" })
+  local b2 = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(b2, 0, -1, true, { "first", "second" })
+  local R = paste._range_from_pos
+  local function rng(buf, v, c, mode)
+    return table.concat({ R(v, c, mode, gl(buf)) }, ",")
+  end
+  -- forward charwise "word": v-mark on 'w' (col 1), cursor on 'd' (col 4)
+  check("range: forward charwise covers the whole word",
+    rng(b1, { 0, 1, 1, 0 }, { 0, 1, 4, 0 }, "v") == "1,0,1,4")
+  -- the round-5 bug: backward charwise left the outer letters around the marker
+  check("range: backward charwise covers the whole word",
+    rng(b1, { 0, 1, 4, 0 }, { 0, 1, 1, 0 }, "v") == "1,0,1,4")
+  check("range: backward charwise covers the inner bytes",
+    rng(b1, { 0, 1, 4, 0 }, { 0, 1, 2, 0 }, "v") == "1,1,1,4")
+  check("range: forward charwise multi-line",
+    rng(b2, { 0, 1, 3, 0 }, { 0, 2, 4, 0 }, "v") == "1,2,2,4")
+  check("range: backward charwise multi-line",
+    rng(b2, { 0, 2, 4, 0 }, { 0, 1, 3, 0 }, "v") == "1,2,2,4")
+  check("range: backward linewise selects whole lines",
+    rng(b2, { 0, 2, 1, 0 }, { 0, 1, 1, 0 }, "V") == "1,0,2,6")
+  check("range: forward linewise selects whole lines",
+    rng(b2, { 0, 1, 1, 0 }, { 0, 2, 3, 0 }, "V") == "1,0,2,6")
+  check("range: single byte selection stays put",
+    rng(b1, { 0, 1, 2, 0 }, { 0, 1, 2, 0 }, "v") == "1,1,1,2")
+  vim.api.nvim_buf_delete(b1, { force = true })
+  vim.api.nvim_buf_delete(b2, { force = true })
+end
+
 -- restore
 paste._nonce = real_nonce
 paste._current_session = real_session

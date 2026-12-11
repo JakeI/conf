@@ -163,21 +163,34 @@ local function visual_active()
 end
 
 -- (srow, scol0, erow, ecol1): scol0 is the first selected byte (0-based),
--- ecol1 the last selected byte (1-based); linewise selects whole lines
-local function selection_range()
-  local v = vim.fn.getpos("v")
-  local c = vim.fn.getpos(".")
+-- ecol1 the last selected byte (1-based); linewise selects whole lines.
+-- v/c are getpos results (v = selection start, c = cursor = selection end);
+-- split out from selection_range() so tests can drive it directly
+local function range_from_pos(v, c, mode, get_line)
   local srow, scol = v[2], v[3] - 1
   local erow, ecol = c[2], c[3]
-  if vim.fn.mode() == "V" then
+  if mode == "V" then
     scol = 0
-    ecol = #(vim.api.nvim_buf_get_lines(0, erow - 1, erow, true)[1] or "")
+    ecol = #get_line(erow)
   end
-  if srow > erow or (srow == erow and scol > ecol) then
+  if srow > erow or (srow == erow and scol > ecol - 1) then
+    -- backward selection: the cursor is at the start, the v-mark at the end;
+    -- scol came from the v-mark 1-based col, ecol from the cursor 1-based col
     srow, erow = erow, srow
-    scol, ecol = ecol, scol
+    scol, ecol = ecol - 1, scol + 1
+    if mode == "V" then -- linewise selects whole lines either way
+      scol = 0
+      ecol = #get_line(erow)
+    end
   end
   return srow, scol, erow, ecol
+end
+
+local function selection_range()
+  return range_from_pos(vim.fn.getpos("v"), vim.fn.getpos("."),
+    vim.fn.mode(), function(row)
+      return vim.api.nvim_buf_get_lines(0, row - 1, row, true)[1] or ""
+    end)
 end
 
 local function lines_between(srow, erow)
@@ -492,6 +505,7 @@ M._scoped_agent = scoped_agent -- test hook
 
 M._state = M._state or {}
 M._store_path = vim.fn.stdpath("state") .. "/aipaste.json"
+M._range_from_pos = range_from_pos -- test hook (backward-selection coverage)
 
 local marker_counter = 0
 
@@ -1356,15 +1370,16 @@ function M.setup()
       vim.log.levels.INFO)
   end, vim.tbl_extend("force", opts, { desc = "AI paste: show settings" }))
 
-  -- placeholder helpers (no collisions: the action keys are f F s S d m g)
-  map("n", "<leader>zc", function() M.cancel_last() end,
+  -- placeholder helpers (no collisions: the action keys are f F s S d m g);
+  -- also in visual mode so the <leader>z panel shows them there
+  map({ "n", "x" }, "<leader>zc", function() M.cancel_last() end,
     vim.tbl_extend("force", opts,
       { desc = "AI paste: cancel the last AI query (restore the text)" }))
-  map("n", "<leader>zC", function() M.cancel_all() end,
+  map({ "n", "x" }, "<leader>zC", function() M.cancel_all() end,
     vim.tbl_extend("force", opts, { desc = "AI paste: cancel all AI queries" }))
-  map("n", "<leader>zS", function() M.status() end,
+  map({ "n", "x" }, "<leader>zS", function() M.status() end,
     vim.tbl_extend("force", opts, { desc = "AI paste: overview of the AI paste runs" }))
-  map("n", "<leader>zU", function() M.restore() end,
+  map({ "n", "x" }, "<leader>zU", function() M.restore() end,
     vim.tbl_extend("force", opts, { desc = "AI paste: undo the AI text under the cursor" }))
 
   vim.api.nvim_create_user_command("AIPaste", function(cmd)

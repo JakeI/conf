@@ -1297,3 +1297,40 @@ does not stop opencode promptly — the late callback still fired and the
 entry completed correctly, and `<leader>zc` remains the reliable way to stop
 a run; and because the store file is session-scoped, other nvim instances
 starting meanwhile truncate it (by design — in-memory state is what counts).
+
+## Round 5 — AI paste backward selection and visual-mode panels (2026-12-11)
+
+Two bugs reported after the round-4 redesign.
+
+**Placeholder left the first/last letter of a backward selection.**
+`selection_range()` stored `scol` as 0-based-inclusive (`getpos("v")[3] - 1`)
+but `ecol` as 1-based-inclusive (== 0-based-exclusive, which is what
+`nvim_buf_set_text` wants). Forward selections happen to line up, but the
+backward-selection swap exchanged the two columns as if they shared a
+convention: selecting `gamma` backwards replaced only `amm`, leaving
+`g<aipast-…>a` and finally `ggammaa` after completion — hence the "only in
+some cases" impression (only backward selections were broken, and backward
+linewise ones were broken differently). The swap now normalizes the columns
+(`scol, ecol = ecol - 1, scol + 1`) and linewise selections re-derive the
+whole-line span afterwards. The logic moved into a pure `range_from_pos(v, c,
+mode, get_line)` hook (`paste._range_from_pos`) with 8 new unit checks in
+`tests/aipaste_output.lua` covering forward/backward charwise (single- and
+multi-line), forward/backward linewise and single-byte spans.
+
+**Visual-mode which-key panels showed bare "+N keymaps" counts.**
+The group specs in `plugins.lua` registered without a `mode`, so which-key
+only knew the groups for normal mode and collapsed to raw counts in visual
+mode (the round-4 fix had only added descriptions to the visual `g` panel).
+Groups that actually have visual-mode children (`<leader>`, `a`, `d`, `e`,
+`r`, `S`, `z`, `z`-prefix) now register with `mode = { "n", "x" }`. The
+`<leader>z` panel additionally lacked the four round-4 helper keys because
+`zc/zC/zS/zU` were mapped `"n"`-only; they are now `{ "n", "x" }` (cancel,
+status and restore do not depend on the mode).
+
+Verified live in tmux with real `opencode run` (kit/alias.medium-local):
+backward charwise selection of `gamma` produced a marker covering exactly the
+word, the result replaced it correctly and `zU` restored the original; the
+visual leader panel shows named groups, the visual `<leader>z` panel lists
+all action and helper keys, the visual `g` panel is unchanged, and visual
+`zU` restores. All 11 offline suites pass (146 checks in
+`aipaste_output`).
