@@ -1,0 +1,689 @@
+#!/usr/bin/env python3
+"""sst — speech-to-text for agents, via the KIT KI-Toolbox whisper endpoint.
+
+Converts an audio file into a transcript. Basic mode sends the file (or a
+--start/--end region of it) to the KIT KI-Toolbox transcription API. With
+--diarize, the recording is additionally run through local neural speaker
+diarization (nvidia/Nemotron-3-Diarization) and the transcript is split into
+speaker-attributed, timestamped segments — one transcription request per
+speaker turn, which is how timestamps are obtained even though the KIT
+endpoint itself returns none.
+
+The main script is stdlib-only. The heavy diarization dependencies (torch,
+transformers) live in a lazily created uv-managed environment used only by
+the sst_diarize.py worker, so plain transcription never pays for them.
+
+Environment:
+    KIT_VOICE_API_KEY          API key (else --api-key-file is used)
+    KIT_VOICE_API_KEY_FILE     key file path (default ~/.config/transcriber/kit-api-key)
+    KIT_TRANSCRIBE_TIMEOUT     request timeout seconds (default 120)
+    SST_BASE_URL, SST_MODEL    endpoint/model overrides
+    SST_DIARIZE_WITH           uv --with spec for diarization env
+                               (default "torch,transformers==5.23.0")
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+import uuid
+import wave
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+DEFAULT_BASE_URL = "https://ki-toolbox.scc.kit.edu/api/v1"
+DEFAULT_MODEL = "whisper-1"
+DEFAULT_KEY_FILE = Path.home() / ".config" / "transcriber" / "kit-api-key"
+DEFAULT_TIMEOUT = 120.0
+DEFAULT_MAX_SPEAKERS = 8
+DEFAULT_WINDOW = 300.0
+
+# Speaker turns closer together than this, and of the same speaker, are
+# transcribed as one request.
+TURN_MERGE_GAP = 1.5
+# Never send a single request for more audio than this (seconds).
+CHUNK_CAP = 240.0
+# Turns shorter than this are dropped as spurious.
+MIN_TURN = 0.4
+
+AUDIO_CONTENT_TYPES = {
+    ".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4", ".ogg": "audio/ogg", ".opus": "audio/opus",
+    ".flac": "audio/flac", ".webm": "audio/webm", ".aiff": "audio/aiff",
+    ".aif": "audio/aiff",
+}
+
+STATUS_HINTS = {
+    401: "API key missing or rejected by the server.",
+    403: "API key valid but not permitted for this endpoint.",
+    404: "Endpoint not found — check the base URL.",
+    413: "Audio file too large for the server.",
+    422: "Server rejected the request parameters.",
+    429: "Rate limited — retry later.",
+}
+
+DIARIZATION_MODEL = "nvidia/Nemotron-3-Diarization"
+DIARIZATION_REVISION = "52a432672732425e4c19765b9fec9b5810e6f4ba"
+
+
+class SstError(Exception):
+    """Fatal, user-facing error."""
+
+
+def log(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# time parsing and formatting
+
+
+def parse_timepoint(text: str) -> float:
+    """Parse "90", "12.5", "1:23" or "1:02:03" into seconds."""
+    text = text.strip()
+    if not text:
+        raise ValueError("empty time")
+    if re.fullmatch(r"[+-]?\d+(\.\d+)?", text):
+        value = float(text)
+        if value < 0:
+            raise ValueError(f"negative time: {text}")
+        return value
+    parts = text.split(":")
+    if not 2 <= len(parts) <= 3 or not all(p and re.fullmatch(r"\d+(\.\d+)?", p) for p in parts):
+        raise ValueError(f"cannot parse time: {text!r} (use seconds or H:MM:SS)")
+    seconds = 0.0
+    for part in parts:
+        seconds = seconds * 60 + float(part)
+    return seconds
+
+
+def format_clock(seconds: float, *, comma: bool = False) -> str:
+    """Format seconds as HH:MM:SS[,.]mmm."""
+    if seconds < 0:
+        seconds = 0.0
+    total_ms = int(round(seconds * 1000))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    sep = "," if comma else "."
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{ms:03d}"
+
+
+def format_short_clock(seconds: float) -> str:
+    """Compact HH:MM:SS (or MM:SS below an hour) for progress messages."""
+    total = int(round(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+# --------------------------------------------------------------------------
+# audio file handling
+
+
+def require_tool(name: str) -> str:
+    path = shutil.which(name)
+    if not path:
+        raise SstError(f"{name} is required but was not found on PATH.")
+    return path
+
+
+def probe_duration(audio_path: Path, ffprobe: str) -> float:
+    """Duration in seconds via ffprobe, falling back to the wave module."""
+    result = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path)],
+        capture_output=True, text=True)
+    try:
+        return float(result.stdout.strip())
+    except ValueError:
+        pass
+    try:
+        with wave.open(str(audio_path), "rb") as handle:
+            return handle.getnframes() / handle.getframerate()
+    except (wave.Error, EOFError, OSError):
+        raise SstError(f"cannot determine duration of {audio_path}")
+
+
+def extract_region(audio_path: Path, start: float, end: float, ffmpeg: str,
+                   dest: Path) -> None:
+    """Re-encode a region to 16 kHz mono PCM WAV for chunking/diarization."""
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+           "-i", str(audio_path)]
+    if start > 0:
+        cmd += ["-ss", f"{start:.3f}"]
+    if end is not None:
+        cmd += ["-to", f"{end:.3f}"]
+    cmd += ["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dest)]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0 or not dest.exists():
+        raise SstError(f"ffmpeg failed to extract region: {result.stderr.strip()}")
+
+
+def extract_chunk(prepared: Path, start: float, length: float, ffmpeg: str,
+                  dest: Path) -> None:
+    """Cut a chunk out of the prepared 16 kHz WAV (sample-accurate)."""
+    result = subprocess.run(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+         "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", str(prepared),
+         "-c", "copy", str(dest)],
+        capture_output=True, text=True)
+    if result.returncode != 0 or not dest.exists():
+        raise SstError(f"ffmpeg failed to cut chunk: {result.stderr.strip()}")
+
+
+# --------------------------------------------------------------------------
+# API key handling (shared conventions with the transcriber project)
+
+
+def resolve_api_key(explicit: str | None, key_file: str | None) -> str:
+    if explicit:
+        return explicit.strip()
+    env_key = os.environ.get("KIT_VOICE_API_KEY")
+    if env_key:
+        return env_key.strip()
+    file_env = os.environ.get("KIT_VOICE_API_KEY_FILE")
+    path = Path(key_file) if key_file else (
+        Path(file_env) if file_env else DEFAULT_KEY_FILE)
+    try:
+        key = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise SstError(
+            f"no API key: set KIT_VOICE_API_KEY or provide {path} ({exc})")
+    if not key:
+        raise SstError(f"API key file {path} is empty.")
+    return key
+
+
+def redact(text: str, api_key: str | None) -> str:
+    if api_key:
+        text = text.replace(api_key, "***")
+    return re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-***", text)
+
+
+# --------------------------------------------------------------------------
+# transcription request
+
+
+def build_multipart(fields, file_field, filename, content, boundary=None):
+    """Encode multipart/form-data. Returns (body, content_type header)."""
+    boundary = boundary or "----sst" + uuid.uuid4().hex
+    parts = []
+    for name, value in fields:
+        parts.append(
+            (f'--{boundary}\r\n'
+             f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+             f'{value}\r\n').encode("utf-8"))
+    content_type = AUDIO_CONTENT_TYPES.get(
+        Path(filename).suffix.lower(), "application/octet-stream")
+    parts.append(
+        (f'--{boundary}\r\n'
+         f'Content-Disposition: form-data; name="{file_field}"; '
+         f'filename="{filename}"\r\n'
+         f'Content-Type: {content_type}\r\n\r\n').encode("utf-8"))
+    parts.append(content)
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def parse_verbose_segments(data) -> list | None:
+    """Extract (start, end, text) segments from a verbose_json response."""
+    raw = data.get("segments") if isinstance(data, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return None
+    segments = []
+    for seg in raw:
+        if not isinstance(seg, dict):
+            continue
+        text = str(seg.get("text", "")).strip()
+        try:
+            start = float(seg.get("start"))
+            end = float(seg.get("end"))
+        except (TypeError, ValueError):
+            continue
+        if text:
+            segments.append({"start": start, "end": end, "text": text})
+    segments.sort(key=lambda s: (s["start"], s["end"]))
+    return segments or None
+
+
+def transcribe(audio_bytes: bytes, filename: str, *, base_url: str, model: str,
+               language: str | None, api_key: str, timeout: float) -> list:
+    """POST one request; return a list of segment dicts covering the audio."""
+    url = base_url.rstrip("/") + "/audio/transcriptions"
+    fields = [("model", model), ("response_format", "verbose_json")]
+    if language:
+        fields.append(("language", language))
+    body, content_type = build_multipart(fields, "file", filename, audio_bytes)
+    request = urllib.request.Request(url, data=body, method="POST")
+    request.add_header("Content-Type", content_type)
+    request.add_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace").strip()[:500]
+        except Exception:
+            pass
+        hint = STATUS_HINTS.get(exc.code, "")
+        message = f"transcription request failed: HTTP {exc.code}"
+        if hint:
+            message += f" — {hint}"
+        if detail:
+            message += f" ({redact(detail, api_key)})"
+        raise SstError(message) from exc
+    except urllib.error.URLError as exc:
+        raise SstError(
+            f"cannot reach {base_url}: {redact(str(exc.reason), api_key)}") from exc
+    except TimeoutError as exc:
+        raise SstError(f"transcription request timed out after {timeout:.0f}s")
+
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except json.JSONDecodeError:
+        data = {"text": raw.decode("utf-8", "replace")}
+
+    text = ""
+    if isinstance(data, dict):
+        text = str(data.get("text", "") or "").strip()
+        segments = parse_verbose_segments(data)
+    else:
+        segments = None
+        text = str(data).strip()
+    if segments:
+        return segments
+    if not text:
+        return []
+    # The KIT endpoint returns no timestamps: the text covers the whole
+    # request as one segment.
+    return [{"start": 0.0, "end": 0.0, "text": text, "untimed": True}]
+
+
+# --------------------------------------------------------------------------
+# chunking
+
+
+def merge_turns(turns, *, gap: float = TURN_MERGE_GAP, cap: float = CHUNK_CAP,
+                min_turn: float = MIN_TURN):
+    """Merge same-speaker turns into transcription chunks, capped at cap."""
+    chunks = []
+    for turn in sorted(turns, key=lambda t: (t["start"], t["end"])):
+        if turn["end"] - turn["start"] < min_turn:
+            continue
+        if (chunks and chunks[-1]["speaker"] == turn["speaker"]
+                and turn["start"] - chunks[-1]["end"] <= gap
+                and turn["end"] - chunks[-1]["start"] <= cap):
+            chunks[-1]["end"] = turn["end"]
+            continue
+        chunks.append({"start": turn["start"], "end": turn["end"],
+                       "speaker": turn["speaker"]})
+    # Split anything still over the cap (loses a word or two at the seam).
+    split = []
+    for chunk in chunks:
+        length = chunk["end"] - chunk["start"]
+        if length <= cap:
+            split.append(chunk)
+            continue
+        pieces = int(length / cap) + 1
+        step = length / pieces
+        for index in range(pieces):
+            split.append({
+                "start": chunk["start"] + index * step,
+                "end": chunk["start"] + (index + 1) * step,
+                "speaker": chunk["speaker"]})
+    return split
+
+
+def even_chunks(duration: float, window: float):
+    """Fixed-size windows covering [0, duration]."""
+    if window <= 0:
+        raise SstError("--window must be positive")
+    start = 0.0
+    while start < duration - 1e-6:
+        yield {"start": start, "end": min(start + window, duration),
+               "speaker": None}
+        start += window
+
+
+def label_speakers(chunks):
+    """Replace raw speaker ids with stable 'Speaker N' by first appearance."""
+    order = []
+    for chunk in chunks:
+        if chunk["speaker"] is not None and chunk["speaker"] not in order:
+            order.append(chunk["speaker"])
+    labels = {raw: f"Speaker {index + 1}" for index, raw in enumerate(order)}
+    for chunk in chunks:
+        if chunk["speaker"] is not None:
+            chunk["speaker"] = labels[chunk["speaker"]]
+    return chunks, labels
+
+
+# --------------------------------------------------------------------------
+# diarization worker
+
+
+def run_diarization(wav_path: Path, max_speakers: int) -> dict:
+    """Run the Nemotron worker in the lazily managed uv environment."""
+    worker = Path(__file__).resolve().parent / "sst_diarize.py"
+    if not worker.exists():
+        raise SstError(f"diarization worker not found: {worker}")
+    uv = shutil.which("uv") or shutil.which(str(Path.home() / ".local" / "bin" / "uv"))
+    if not uv:
+        raise SstError("uv is required for diarization but was not found on PATH.")
+    with_spec = os.environ.get("SST_DIARIZE_WITH", "torch,transformers==5.23.0")
+    cmd = [uv, "run", "--no-project", "--python", "3.12"]
+    for spec in with_spec.split(","):
+        if spec.strip():
+            cmd += ["--with", spec.strip()]
+    cmd += [str(worker), str(wav_path), str(max_speakers)]
+    result = subprocess.run(cmd, text=True, capture_output=True)
+    for line in result.stderr.splitlines():
+        log(f"diarize: {line}")
+    if result.returncode != 0:
+        raise SstError(
+            "diarization worker failed.\n"
+            "The first run downloads torch and the Nemotron model (~2 GB); "
+            "check your connection or retry.")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise SstError(f"diarization worker returned invalid output: {exc}")
+
+
+# --------------------------------------------------------------------------
+# output formatting
+
+
+def collapse(text: str) -> str:
+    return " ".join(text.split())
+
+
+def render_txt(segments, *, diarized: bool, timestamps: bool) -> str:
+    lines = []
+    for seg in segments:
+        text = collapse(seg["text"])
+        prefix = ""
+        if timestamps and seg.get("end"):
+            prefix += f"[{format_short_clock(seg['start'])}] "
+        if diarized and seg.get("speaker"):
+            prefix += f"[{seg['speaker']}] "
+        lines.append((prefix + text).strip())
+    return "\n".join(lines) + "\n"
+
+
+def render_json(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
+def render_cues(segments, renderer) -> str:
+    lines = []
+    for index, seg in enumerate(segments, 1):
+        lines.append(f"{index}\n{renderer(seg['start'], seg['end'])}\n"
+                     f"{collapse(seg['text'])}\n")
+    return "\n".join(lines)
+
+
+def render_srt(segments) -> str:
+    return render_cues(
+        segments,
+        lambda s, e: f"{format_clock(s, comma=True)} --> {format_clock(e, comma=True)}")
+
+
+def render_vtt(segments) -> str:
+    body = render_cues(
+        segments,
+        lambda s, e: f"{format_clock(s)} --> {format_clock(e)}")
+    return "WEBVTT\n\n" + body
+
+
+def fill_untimed(segments, duration: float) -> list:
+    """Give blob segments (from a timestamp-less response) real bounds."""
+    for seg in segments:
+        if seg.get("untimed"):
+            seg["start"] = 0.0
+            seg["end"] = duration
+            seg.pop("untimed", None)
+    return segments
+
+
+# --------------------------------------------------------------------------
+# main pipeline
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sst",
+        description="Transcribe an audio file via the KIT KI-Toolbox whisper "
+                    "endpoint, optionally with neural speaker diarization.")
+    parser.add_argument("audio", help="audio file to transcribe")
+    parser.add_argument("--start", metavar="TIME",
+                        help="start of the region to transcribe "
+                             "(seconds or H:MM:SS)")
+    parser.add_argument("--end", metavar="TIME",
+                        help="end of the region to transcribe "
+                             "(seconds or H:MM:SS)")
+    parser.add_argument("--language", metavar="CODE",
+                        help="language hint, e.g. de or en (default: auto)")
+    parser.add_argument("--diarize", action="store_true",
+                        help="attribute speech to speakers with local neural "
+                             "diarization (first run downloads ~2 GB)")
+    parser.add_argument("--speakers", type=int, default=DEFAULT_MAX_SPEAKERS,
+                        metavar="N", help="maximum number of speakers for "
+                        "--diarize, 1-8 (default 8)")
+    parser.add_argument("-f", "--format", choices=("txt", "json", "srt", "vtt"),
+                        default="txt", dest="format",
+                        help="output format (default txt)")
+    parser.add_argument("-o", "--output", metavar="FILE",
+                        help="write output to FILE (default: stdout)")
+    parser.add_argument("--timestamps", action="store_true",
+                        help="prefix txt output lines with [H:MM:SS]")
+    parser.add_argument("--window", type=float, metavar="SECONDS",
+                        help="transcribe in windows of SECONDS to obtain "
+                             "timestamps without diarization "
+                             f"(default {DEFAULT_WINDOW:.0f} when needed)")
+    parser.add_argument("--model", default=None, help="API model "
+                        f"(default {DEFAULT_MODEL})")
+    parser.add_argument("--base-url", default=None,
+                        help="API base URL override")
+    parser.add_argument("--api-key-file", default=None, metavar="FILE",
+                        help="file containing the API key")
+    parser.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                        help="per-request timeout (default 120)")
+    parser.add_argument("--keep-temp", action="store_true",
+                        help="keep intermediate WAV files and print their path")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="progress output to stderr (chunk-by-chunk)")
+    parser.add_argument("--version", action="version",
+                        version=f"sst {VERSION}")
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        start = parse_timepoint(args.start) if args.start else 0.0
+        if args.end:
+            end = parse_timepoint(args.end)
+            if end <= start:
+                raise SstError("--end must be after --start")
+        else:
+            end = None
+    except (ValueError, SstError) as exc:
+        log(f"sst: {exc}")
+        return 2
+
+    audio_path = Path(args.audio).expanduser()
+    if not audio_path.is_file():
+        log(f"sst: no such file: {audio_path}")
+        return 2
+
+    ffmpeg = require_tool("ffmpeg")
+    ffprobe = require_tool("ffprobe")
+
+    try:
+        result = run_pipeline(audio_path, args, start, end, ffmpeg, ffprobe)
+    except SstError as exc:
+        log(f"sst: {exc}")
+        return 1
+
+    segments = result["segments"]
+    if args.format == "json":
+        output = render_json({
+            "audio": str(audio_path),
+            "region": {"start": start, "end": result["region_end"]},
+            "duration": round(result["duration"], 3),
+            "language": args.language,
+            "model": result["model"],
+            "diarized": result["diarized"],
+            "diarization": result["diarization"],
+            "segments": segments,
+        })
+    elif args.format == "srt":
+        output = render_srt(segments)
+    elif args.format == "vtt":
+        output = render_vtt(segments)
+    else:
+        output = render_txt(segments, diarized=result["diarized"],
+                            timestamps=args.timestamps)
+
+    if args.output:
+        out_path = Path(args.output).expanduser()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(output, encoding="utf-8")
+        log(f"sst: wrote {out_path}")
+    else:
+        sys.stdout.write(output)
+    return 0
+
+
+def run_pipeline(audio_path: Path, args, start: float, end,
+                 ffmpeg: str, ffprobe: str) -> dict:
+    """Transcribe (and optionally diarize); returns a result dict."""
+    total = probe_duration(audio_path, ffprobe)
+    region_end = end if end is not None else total
+    if start >= total:
+        raise SstError(f"--start {format_short_clock(start)} is past the end "
+                       f"of the file ({format_short_clock(total)})")
+    region_end = min(region_end, total)
+    duration = region_end - start
+
+    api_key = resolve_api_key(None, args.api_key_file)
+    base_url = args.base_url or os.environ.get("SST_BASE_URL", DEFAULT_BASE_URL)
+    model = args.model or os.environ.get("SST_MODEL", DEFAULT_MODEL)
+    timeout = args.timeout or float(
+        os.environ.get("KIT_TRANSCRIBE_TIMEOUT", DEFAULT_TIMEOUT))
+    if args.speakers < 1 or args.speakers > 8:
+        raise SstError("--speakers must be between 1 and 8")
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="sst-"))
+    if args.keep_temp:
+        log(f"sst: temp files in {temp_dir}")
+
+    def cleanup():
+        if not args.keep_temp:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    needs_prepared = args.diarize or args.window or start > 0 or end is not None
+    prepared = temp_dir / "region.wav"
+    if needs_prepared:
+        if args.verbose:
+            log(f"sst: extracting {format_short_clock(start)}-"
+                f"{format_short_clock(region_end)} to 16 kHz mono")
+        extract_region(audio_path, start, region_end, ffmpeg, prepared)
+
+    try:
+        if args.diarize:
+            if args.verbose:
+                log("sst: running neural speaker diarization "
+                    "(first run downloads the model)")
+            diarization = run_diarization(prepared, args.speakers)
+            turns = diarization.get("exclusive") or []
+            chunks = merge_turns(turns)
+            chunks, labels = label_speakers(chunks)
+            diarized = bool(chunks)
+            diarization_meta = {
+                "model": DIARIZATION_MODEL,
+                "revision": DIARIZATION_REVISION,
+                "speakers_found": len(labels),
+                **(diarization.get("metadata") or {}),
+            }
+            if not chunks:
+                log("sst: diarization found no speech; transcribing the "
+                    "whole region")
+                chunks = [{"start": 0.0, "end": duration, "speaker": None}]
+        elif args.window:
+            window = args.window if args.window else DEFAULT_WINDOW
+            chunks = list(even_chunks(duration, window))
+            chunks, _ = label_speakers(chunks)
+            diarized = False
+            diarization_meta = None
+        else:
+            chunks = [{"start": 0.0, "end": duration, "speaker": None}]
+            diarized = False
+            diarization_meta = None
+
+        segments = []
+        total_chunks = len(chunks)
+        for index, chunk in enumerate(chunks, 1):
+            length = chunk["end"] - chunk["start"]
+            if chunk["start"] == 0.0 and length >= duration and not diarized \
+                    and not args.window:
+                # Single untimed request: upload the original file (better
+                # quality) or the region when one was selected.
+                source = audio_path if not needs_prepared else prepared
+            else:
+                source = temp_dir / f"chunk-{index:04d}.wav"
+                extract_chunk(prepared, chunk["start"], length, ffmpeg, source)
+            if args.verbose:
+                speaker = f" [{chunk['speaker']}]" if chunk["speaker"] else ""
+                log(f"sst: transcribing chunk {index}/{total_chunks} "
+                    f"({format_short_clock(chunk['start'])}-"
+                    f"{format_short_clock(chunk['end'])}){speaker}")
+            with open(source, "rb") as handle:
+                audio_bytes = handle.read()
+            parts = transcribe(
+                audio_bytes, source.name, base_url=base_url, model=model,
+                language=args.language, api_key=api_key, timeout=timeout)
+            for part in parts:
+                text = part["text"].strip()
+                if not text:
+                    continue
+                segments.append({
+                    "start": round(chunk["start"] + part["start"], 3),
+                    "end": round(chunk["start"] + (part["end"] or length), 3),
+                    "text": text,
+                    **({"speaker": chunk["speaker"]} if chunk["speaker"] else {}),
+                })
+            cleanup_chunk = temp_dir / f"chunk-{index:04d}.wav"
+            if cleanup_chunk.exists() and not args.keep_temp:
+                cleanup_chunk.unlink()
+        segments.sort(key=lambda s: (s["start"], s["end"]))
+        if not diarized and not args.window:
+            fill_untimed(segments, duration)
+        return {
+            "segments": segments,
+            "duration": duration,
+            "region_end": region_end,
+            "model": model,
+            "diarized": diarized,
+            "diarization": diarization_meta,
+        }
+    finally:
+        cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
