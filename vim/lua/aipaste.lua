@@ -15,10 +15,30 @@
 --   :AIPasteSession [on|off]
 --                          use the newest opencode session of this folder/repo
 --                          instead of a standalone archived run
+--   :AIPasteCancel        cancel the last running query (restore the text)
+--   :AIPasteCancelAll     cancel all running queries
+--   :AIPasteStatus        live overview of this session's AI paste runs
+--   :AIPasteRestore       undo the AI text under the cursor (restore the
+--                         original text)
 --
 -- Mappings (see setup()): <leader>z group; the action keys are operators in
 -- normal mode (<leader>zfap = professionalize a paragraph) and selection
--- mappings in visual mode.
+-- mappings in visual mode. Helper keys: <leader>zc / <leader>zC cancel the
+-- last / all runs, <leader>zS opens the status overview, <leader>zU undoes
+-- the AI text under the cursor.
+--
+-- Placeholder flow: for all outputs except "float", invoking an action
+-- immediately replaces the selection with a marker (<aipast-xxxxxxxx>, a hash
+-- of the original text + time + counter) and records the original text. While
+-- the AI runs the buffer can be edited freely; when the result arrives the
+-- marker is found literally and replaced by it ("below" output: the marker
+-- text is removed and the result is inserted below, without stealing focus).
+-- A deleted marker means the result is orphaned and shown in a popup; a
+-- failed run restores the original text in place of the marker. Cancelling
+-- restores the original text and ignores late results; :AIPasteRestore undoes
+-- finished AI text under the cursor. The entries are kept for the whole
+-- session (overview, cancel, restore) and mirrored to a state file that is
+-- truncated at every nvim start.
 --
 -- Transport: results come from `opencode run --format json`; only the text of
 -- the final step is considered, and it must carry a machine-checked, nonce-
@@ -458,6 +478,387 @@ end
 
 M._scoped_agent = scoped_agent -- test hook
 
+-- ---------------------------------------------------------------------------
+-- placeholder state
+--
+-- Invoking an action (all outputs except "float") replaces the selection with
+-- a <aipast-xxxxxxxx> marker at once and records the original text, so the
+-- buffer can be edited freely while the AI runs. Completion, failure, cancel
+-- and restore all work by literal marker/result search in the recorded
+-- buffer; no window or buffer is ever switched. Entries stay in M._state for
+-- the whole session (status overview, cancel, restore) and are mirrored to a
+-- state file that setup() truncates at every nvim start (session scope).
+-- ---------------------------------------------------------------------------
+
+M._state = M._state or {}
+M._store_path = vim.fn.stdpath("state") .. "/aipaste.json"
+
+local marker_counter = 0
+
+-- 8 hex chars over the original text + time + counter (sha256; the counter
+-- keeps two identical invocations within the same second apart)
+local function make_marker(text)
+  marker_counter = marker_counter + 1
+  local digest = vim.fn.sha256(text .. "|" .. tostring(os.time()) .. "|" .. marker_counter)
+  return "<aipast-" .. digest:sub(1, 8) .. ">"
+end
+
+local function persist_state()
+  pcall(function()
+    vim.fn.mkdir(vim.fn.fnamemodify(M._store_path, ":h"), "p")
+    vim.fn.writefile({ vim.json.encode(M._state) }, M._store_path)
+  end)
+end
+
+function M._reset_state()
+  M._state = {}
+  persist_state()
+end
+
+-- all literal occurrences of `needle` (may span lines) in `bufnr`:
+-- {srow, scol, erow, ecol} with 1-based rows and 0-based cols (ecol exclusive)
+local function find_spans(bufnr, needle)
+  if not (type(needle) == "string" and #needle > 0
+      and vim.api.nvim_buf_is_valid(bufnr)) then
+    return {}
+  end
+  local parts = vim.split(needle, "\n", { plain = true })
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, true)
+  local spans = {}
+  for r = 1, math.max(#lines - #parts + 1, 0) do
+    local c = lines[r]:find(parts[1], 1, true)
+    while c do
+      local ok = true
+      for k = 2, #parts do
+        local want = parts[k]
+        local have = lines[r + k - 1]
+        if k == #parts then
+          if have == nil or have:sub(1, #want) ~= want then
+            ok = false
+          end
+        elseif have ~= want then
+          ok = false
+        end
+        if not ok then
+          break
+        end
+      end
+      if ok then
+        spans[#spans + 1] = {
+          srow = r,
+          scol = c - 1,
+          erow = r + #parts - 1,
+          ecol = #parts == 1 and (c - 1 + #needle) or #parts[#parts],
+        }
+      end
+      c = lines[r]:find(parts[1], c + 1, true)
+    end
+  end
+  return spans
+end
+
+-- replace a span found by find_spans with `text` (may contain \n); returns
+-- the span of the inserted text
+local function replace_span(bufnr, span, text)
+  local parts = vim.split(text, "\n", { plain = true })
+  vim.api.nvim_buf_set_text(bufnr, span.srow - 1, span.scol, span.erow - 1, span.ecol, parts)
+  return {
+    srow = span.srow,
+    scol = span.scol,
+    erow = span.srow + #parts - 1,
+    ecol = #parts == 1 and (span.scol + #parts[1]) or #parts[#parts],
+  }
+end
+
+-- replace every occurrence of the entry's marker with its original text
+-- (cancel); returns how many occurrences were restored
+local function restore_orig(bufnr, entry)
+  local restored = 0
+  while true do
+    local spans = find_spans(bufnr, entry.marker)
+    if #spans == 0 then
+      return restored
+    end
+    replace_span(bufnr, spans[1], entry.orig_text)
+    restored = restored + 1
+  end
+end
+
+-- "below" output: the marker stands for the original selection; remove it and
+-- put the result where the marker was / below its line (mirrors the old
+-- insert_below semantics, minus the focus steal — the recorded buffer is
+-- edited directly, no window or buffer is switched)
+local function apply_below(bufnr, span, marker, result)
+  local parts = vim.split(result, "\n", { plain = true })
+  local line = vim.api.nvim_buf_get_lines(bufnr, span.srow - 1, span.srow, true)[1] or ""
+  local range
+  if line == marker then
+    -- the marker fills the line (linewise selection): the result takes its
+    -- place
+    vim.api.nvim_buf_set_lines(bufnr, span.srow - 1, span.srow, true, parts)
+    range = { srow = span.srow, scol = 0, erow = span.srow + #parts - 1,
+      ecol = #parts[#parts] }
+  else
+    -- inline marker: remove the marker text; the result goes below the line
+    vim.api.nvim_buf_set_text(bufnr, span.srow - 1, span.scol, span.erow - 1, span.ecol, {})
+    line = vim.api.nvim_buf_get_lines(bufnr, span.srow - 1, span.srow, true)[1] or ""
+    if line == "" then
+      vim.api.nvim_buf_set_lines(bufnr, span.srow - 1, span.srow, true, parts)
+      range = { srow = span.srow, scol = 0, erow = span.srow + #parts - 1,
+        ecol = #parts[#parts] }
+    else
+      vim.api.nvim_buf_set_lines(bufnr, span.srow, span.srow, true, parts)
+      range = { srow = span.srow + 1, scol = 0, erow = span.srow + #parts,
+        ecol = #parts[#parts] }
+    end
+  end
+  return range
+end
+
+-- replace the recorded selection with the marker in its own buffer, without
+-- switching buffers or windows
+local function place_marker(sel, marker)
+  vim.api.nvim_buf_set_text(sel.buf, sel.srow - 1, sel.scol, sel.erow - 1, sel.ecol,
+    { marker })
+  if vim.api.nvim_get_current_buf() == sel.buf then
+    vim.api.nvim_win_set_cursor(0, { sel.srow, sel.scol })
+  end
+end
+
+local function new_entry(item, text, sel, marker)
+  return {
+    id = marker,
+    marker = marker,
+    action = item.name,
+    query = item.query, -- only set for custom queries
+    output = item.output == "below" and "below" or "replace",
+    model = vim.g.aipaste_model or DEFAULT_MODEL,
+    bufnr = sel.buf,
+    bufname = vim.api.nvim_buf_get_name(sel.buf),
+    orig_text = text,
+    orig = { srow = sel.srow, scol = sel.scol, erow = sel.erow, ecol = sel.ecol },
+    status = "running",
+    started_at = os.time(),
+  }
+end
+
+-- the run finished with a validated result
+local function complete_entry(entry, result)
+  if entry.status ~= "running" then
+    return -- cancelled while running: the late result is ignored entirely
+  end
+  local spans = find_spans(entry.bufnr, entry.marker)
+  if #spans == 0 then
+    entry.status = "orphaned"
+    entry.finished_at = os.time()
+    persist_state()
+    if vim.api.nvim_buf_is_valid(entry.bufnr) then
+      notify(("the placeholder for %q was removed while running;"
+        .. " the result is shown in a popup"):format(entry.action))
+    else
+      notify(("the buffer was closed while %q was running;"
+        .. " the result is shown in a popup"):format(entry.action))
+    end
+    float_result(result, entry.action)
+    return
+  end
+  local range
+  if entry.output == "below" then
+    range = apply_below(entry.bufnr, spans[1], entry.marker, result)
+  else
+    range = replace_span(entry.bufnr, spans[1], result)
+  end
+  entry.result_text = result
+  entry.result_range = range
+  entry.status = "done"
+  entry.finished_at = os.time()
+  persist_state()
+  notify(("%s finished; the placeholder was replaced"
+    .. " (<leader>zU restores the original text, <leader>zS the overview)")
+    :format(entry.action), vim.log.levels.INFO)
+end
+
+-- the run failed (nonzero exit, timeout, no envelope); the original text goes
+-- back in place of the marker while it is still there
+local function fail_entry(entry, msg)
+  if entry.status ~= "running" then
+    notify(msg, vim.log.levels.ERROR) -- already cancelled: report, change nothing
+    return
+  end
+  if #find_spans(entry.bufnr, entry.marker) > 0 then
+    restore_orig(entry.bufnr, entry)
+    entry.status = "failed"
+    persist_state()
+    notify(msg .. "; the original text was restored", vim.log.levels.ERROR)
+  else
+    entry.status = "failed-orphaned"
+    persist_state()
+    notify(msg, vim.log.levels.ERROR)
+    float_result(msg, "AIPaste error")
+  end
+end
+
+-- cancel: the status is set first, so a completion racing in another
+-- scheduled callback sees "cancelled" and ignores its result
+local function cancel_entries(entries)
+  for _, entry in ipairs(entries) do
+    entry.status = "cancelled"
+  end
+  local restored = 0
+  for _, entry in ipairs(entries) do
+    restored = restored + restore_orig(entry.bufnr, entry)
+  end
+  persist_state()
+  return restored
+end
+
+function M.cancel_last()
+  for i = #M._state, 1, -1 do
+    local entry = M._state[i]
+    if entry.status == "running" then
+      cancel_entries({ entry })
+      notify(("cancelled %q; the original text was restored"):format(entry.action),
+        vim.log.levels.INFO)
+      return
+    end
+  end
+  notify("no running AI paste to cancel")
+end
+
+function M.cancel_all()
+  local running = {}
+  for _, entry in ipairs(M._state) do
+    if entry.status == "running" then
+      running[#running + 1] = entry
+    end
+  end
+  if #running == 0 then
+    notify("no running AI paste to cancel")
+    return
+  end
+  local restored = cancel_entries(running)
+  notify(("cancelled %d AI paste run(s); %d placeholder(s) restored"):format(
+    #running, restored), vim.log.levels.INFO)
+end
+
+-- undo the AI text under the cursor (only finished runs are restorable)
+function M.restore()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+  for i = #M._state, 1, -1 do
+    local entry = M._state[i]
+    if entry.status == "done" and entry.bufnr == bufnr and entry.result_text then
+      for _, span in ipairs(find_spans(bufnr, entry.result_text)) do
+        local in_span = (row > span.srow or (row == span.srow and col >= span.scol))
+          and (row < span.erow or (row == span.erow and col <= span.ecol))
+        if in_span then
+          replace_span(bufnr, span, entry.orig_text)
+          entry.status = "restored"
+          persist_state()
+          notify(("%s undone; the original text was restored"):format(entry.action),
+            vim.log.levels.INFO)
+          return
+        end
+      end
+    end
+  end
+  notify("cursor is not inside AI-paste generated text", vim.log.levels.ERROR)
+end
+
+-- live overview of this session's runs (scratch buffer aipaste://status,
+-- re-rendered by a uv timer while the buffer exists)
+local status_buf, status_timer
+
+local STATUS_ICONS = {
+  running = "⧗",
+  done = "✓",
+  restored = "↺",
+  cancelled = "⨯",
+  failed = "✗",
+  ["failed-orphaned"] = "✗",
+  orphaned = "?",
+}
+
+local function status_age(entry)
+  local d = os.time() - (entry.started_at or os.time())
+  if d < 0 then
+    d = 0
+  end
+  if d < 60 then
+    return d .. "s"
+  elseif d < 3600 then
+    return math.floor(d / 60) .. "m"
+  end
+  return math.floor(d / 3600) .. "h"
+end
+
+local function render_status(bufnr)
+  local running = 0
+  for _, e in ipairs(M._state) do
+    if e.status == "running" then
+      running = running + 1
+    end
+  end
+  local lines = {
+    ("aipaste runs this session: %d (%d running) — <leader>zc cancels the"
+      .. " last, <leader>zC all, <leader>zU undoes under the cursor")
+      :format(#M._state, running),
+    "",
+  }
+  for i = #M._state, 1, -1 do -- newest first
+    local e = M._state[i]
+    lines[#lines + 1] = string.format("%s %-15s %-18s %-26s %5s  %-16s %s",
+      STATUS_ICONS[e.status] or "?", e.status, e.action, e.model or "?",
+      status_age(e), e.marker, e.bufname ~= "" and e.bufname or "(no name)")
+  end
+  if #M._state == 0 then
+    lines[#lines + 1] = "(no AI paste runs yet)"
+  end
+  vim.bo[bufnr].modifiable = true
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, true, lines)
+  vim.bo[bufnr].modified = false
+  vim.bo[bufnr].modifiable = false
+end
+
+local function stop_status_timer()
+  if status_timer then
+    status_timer:stop()
+    status_timer:close()
+    status_timer = nil
+  end
+end
+
+function M.status()
+  if not (status_buf and vim.api.nvim_buf_is_valid(status_buf)) then
+    status_buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_name(status_buf, "aipaste://status")
+    vim.bo[status_buf].buftype = "nofile"
+    vim.bo[status_buf].swapfile = false
+    vim.bo[status_buf].bufhidden = "wipe"
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      buffer = status_buf,
+      callback = stop_status_timer,
+    })
+    status_timer = vim.uv.new_timer()
+    status_timer:start(500, 500, vim.schedule_wrap(function()
+      if status_buf and vim.api.nvim_buf_is_valid(status_buf) then
+        pcall(render_status, status_buf)
+      end
+    end))
+  end
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_get_buf(win) == status_buf then
+      vim.api.nvim_set_current_win(win)
+      render_status(status_buf)
+      return
+    end
+  end
+  vim.cmd("botright split")
+  vim.api.nvim_win_set_buf(0, status_buf)
+  vim.wo[0].wrap = false
+  render_status(status_buf)
+end
+
 local function finish(result, item, sel)
   if not vim.api.nvim_buf_is_valid(sel.buf) then
     notify("buffer was closed while running; result shown in a popup")
@@ -549,7 +950,22 @@ function M.run(item, text, sel)
     opts.env = vim.tbl_extend("force", vim.fn.environ(), { PWD = agent.dir })
   end
 
-  notify(("running %q with %s…"):format(item.name, model), vim.log.levels.INFO)
+  -- all outputs except "float" use the placeholder flow: the selection is
+  -- replaced by the marker at once and the original text recorded, so the
+  -- buffer can be edited freely while the AI runs. "float" keeps the old
+  -- behaviour (the selection must stay untouched; the result goes to a popup).
+  local entry
+  if item.output ~= "float" and vim.api.nvim_buf_is_valid(sel.buf) then
+    local marker = make_marker(text)
+    entry = new_entry(item, text, sel, marker)
+    place_marker(sel, marker)
+    M._state[#M._state + 1] = entry
+    persist_state()
+  end
+
+  notify(("running %q with %s…%s"):format(item.name, model,
+    entry and " you can keep editing; <leader>zC cancels" or ""),
+    vim.log.levels.INFO)
   local ok_spawn, err_spawn = pcall(vim.system, argv, opts, function(res)
     vim.schedule(function()
       if agent then
@@ -562,13 +978,22 @@ function M.run(item, text, sel)
         local why = res.code == 124
           and ("killed after %d s (timeout)"):format(timeout)
           or ("exit code %d"):format(res.code)
-        notify(("run failed (%s): %s"):format(why, err), vim.log.levels.ERROR)
+        local msg = ("run failed (%s): %s"):format(why, err)
+        if entry then
+          fail_entry(entry, msg)
+        else
+          notify(msg, vim.log.levels.ERROR)
+        end
         return
       end
       local steps, why = parse_events(res.stdout or "")
       if not steps then
-        notify(("run produced no result (%s); nothing was changed"):format(why),
-          vim.log.levels.ERROR)
+        local msg = ("run produced no result (%s)"):format(why)
+        if entry then
+          fail_entry(entry, msg)
+        else
+          notify(msg .. "; nothing was changed", vim.log.levels.ERROR)
+        end
         return
       end
       -- only a completed terminal step counts (observed reasons: "stop" for
@@ -576,9 +1001,13 @@ function M.run(item, text, sel)
       -- anything else means unfinished, truncated or cut-off output
       local final = steps[#steps]
       if not final.finished or final.reason ~= "stop" then
-        notify(("run produced no result (final step not completed: %s);"
-          .. " nothing was changed"):format(final.reason or "no step-finish"),
-          vim.log.levels.ERROR)
+        local msg = ("run produced no result (final step not completed: %s)")
+          :format(final.reason or "no step-finish")
+        if entry then
+          fail_entry(entry, msg)
+        else
+          notify(msg .. "; nothing was changed", vim.log.levels.ERROR)
+        end
         return
       end
       local texts = {}
@@ -590,19 +1019,31 @@ function M.run(item, text, sel)
         -- never insert the raw transcript; show a short preview for diagnosis
         local peek = table.concat(texts, "\n"):gsub("[\r\n]+", " ")
         peek = #peek > 200 and "…" .. peek:sub(-200) or peek
-        notify(("the model returned no valid result envelope (%s);"
-          .. " nothing was changed"):format(peek ~= "" and peek or "empty"),
-          vim.log.levels.ERROR)
+        local msg = ("the model returned no valid result envelope (%s)")
+          :format(peek ~= "" and peek or "empty")
+        if entry then
+          fail_entry(entry, msg)
+        else
+          notify(msg .. "; nothing was changed", vim.log.levels.ERROR)
+        end
         return
       end
-      finish(result, item, sel)
+      if entry then
+        complete_entry(entry, result)
+      else
+        finish(result, item, sel)
+      end
     end)
   end)
   if not ok_spawn then
     if agent then
       vim.fn.delete(agent.dir, "rf")
     end
-    notify(("cannot run opencode: %s"):format(err_spawn), vim.log.levels.ERROR)
+    if entry then
+      fail_entry(entry, ("cannot run opencode: %s"):format(err_spawn))
+    else
+      notify(("cannot run opencode: %s"):format(err_spawn), vim.log.levels.ERROR)
+    end
   end
 end
 
@@ -670,6 +1111,7 @@ end
 -- or gets the text appended after a separator
 local function custom_item(query)
   return { name = "custom query", desc = "", key = "a", output = "replace",
+    query = query,
     prompt = query:find("{text}", 1, true) and query
       or (query .. "\n\n--- TEXT ---\n{text}") }
 end
@@ -872,6 +1314,9 @@ function M.complete_actions(arglead)
 end
 
 function M.setup()
+  -- the placeholder store is session-scoped: fresh at every nvim start
+  M._reset_state()
+
   local map = vim.keymap.set
   local opts = { silent = true }
 
@@ -910,6 +1355,17 @@ function M.setup()
       vim.g.aipaste_use_session and "running-session mode" or "standalone mode"),
       vim.log.levels.INFO)
   end, vim.tbl_extend("force", opts, { desc = "AI paste: show settings" }))
+
+  -- placeholder helpers (no collisions: the action keys are f F s S d m g)
+  map("n", "<leader>zc", function() M.cancel_last() end,
+    vim.tbl_extend("force", opts,
+      { desc = "AI paste: cancel the last AI query (restore the text)" }))
+  map("n", "<leader>zC", function() M.cancel_all() end,
+    vim.tbl_extend("force", opts, { desc = "AI paste: cancel all AI queries" }))
+  map("n", "<leader>zS", function() M.status() end,
+    vim.tbl_extend("force", opts, { desc = "AI paste: overview of the AI paste runs" }))
+  map("n", "<leader>zU", function() M.restore() end,
+    vim.tbl_extend("force", opts, { desc = "AI paste: undo the AI text under the cursor" }))
 
   vim.api.nvim_create_user_command("AIPaste", function(cmd)
     if cmd.args ~= "" then
@@ -962,6 +1418,15 @@ function M.setup()
       vim.log.levels.INFO)
   end, { nargs = "?", complete = function() return { "on", "off" } end,
     desc = "AI paste: use the running opencode session of this folder/repo" })
+
+  vim.api.nvim_create_user_command("AIPasteCancel", function() M.cancel_last() end,
+    { desc = "AI paste: cancel the last running query (restore the original text)" })
+  vim.api.nvim_create_user_command("AIPasteCancelAll", function() M.cancel_all() end,
+    { desc = "AI paste: cancel all running queries" })
+  vim.api.nvim_create_user_command("AIPasteStatus", function() M.status() end,
+    { desc = "AI paste: live overview of this session's AI paste runs" })
+  vim.api.nvim_create_user_command("AIPasteRestore", function() M.restore() end,
+    { desc = "AI paste: undo the AI text under the cursor (restore the original)" })
 end
 
 return M

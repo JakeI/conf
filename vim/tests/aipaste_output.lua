@@ -35,6 +35,10 @@ local N = "nonce-123"
 paste._nonce = function() return N end
 vim.g.aipaste_use_session = false
 
+-- placeholder state isolation: point the store at a scratch file
+paste._store_path = vim.fn.tempname() .. ".aipaste.json"
+paste._reset_state()
+
 -- -- event-level parsing ------------------------------------------------------
 local steps, why = paste._parse_events(table.concat({
   step("step_start", "p1", "m1"),
@@ -143,10 +147,17 @@ local function fake_run(argv, opts, cb)
   call = { argv = argv, opts = opts, cb = cb }
   return { wait = function() end, stop = function() end, pid = -1 }
 end
+local function sel_text(sel)
+  local text = table.concat(sel.snapshot, "\n")
+  if sel.srow == sel.erow then
+    text = text:sub(sel.scol + 1, sel.ecol)
+  end
+  return text
+end
 local function spawn(item, sel)
   call = nil
   vim.system = fake_run
-  paste.run(item, "the text", sel)
+  paste.run(item, sel_text(sel), sel)
   vim.system = real_system
   assert(call, "run did not spawn a process")
   return call
@@ -202,7 +213,7 @@ check("run: prompt ends with the nonce-scoped output contract",
   call.argv[#call.argv]:find('{"nonce":"' .. N .. '","text":"', 1, true) ~= nil
     and call.argv[#call.argv]:find("OUTPUT CONTRACT", 1, true) ~= nil)
 check("run: user text substituted before the contract",
-  call.argv[#call.argv]:find("Fix this: the text", 1, true) ~= nil)
+  call.argv[#call.argv]:find("Fix this: old line", 1, true) ~= nil)
 
 -- explicit model override preserved
 vim.g.aipaste_model = "other/model-x"
@@ -300,7 +311,8 @@ local function run_rejected(tag, stdout)
   run(ITEM, s2, raw_res(stdout))
   check("unchanged: " .. tag, table.concat(buf_lines(s2), "\n") == "untouched",
     table.concat(buf_lines(s2), "\n"))
-  check("notified: " .. tag, notified("nothing was changed"), table.concat(notifs, " / "))
+  check("notified: " .. tag, notified("original text was restored"),
+    table.concat(notifs, " / "))
 end
 run_rejected("final step ended tool-calls (cut-off run)", table.concat({
   step("step_start", "p1", "m1"),
@@ -343,20 +355,179 @@ do
     table.concat(buf_lines(s2), "\n"))
 end
 
--- -- selection changed / buffer closed fallbacks --------------------------------
+-- -- placeholder flow: the marker is placed at invoke time -----------------------
 notifs = {}
 do
+  paste._reset_state()
+  local s = make_sel({ "the selection text" })
+  spawn(ITEM, s)
+  check("placeholder: marker placed at once, before the result arrives",
+    buf_lines(s)[1]:find("^<aipast%-%x%x%x%x%x%x%x%x>$") ~= nil, buf_lines(s)[1])
+  check("placeholder: entry recorded as running",
+    #paste._state == 1 and paste._state[1].status == "running"
+      and paste._state[1].marker == buf_lines(s)[1]
+      and paste._state[1].orig_text == "the selection text"
+      and paste._state[1].bufnr == s.buf
+      and paste._state[1].action == ITEM.name)
+  check("placeholder: notified that editing is safe and how to cancel",
+    notified("keep editing") and notified("zC"), table.concat(notifs, " / "))
+  deliver(ok_res('{"nonce":"' .. N .. '","text":"new line"}'))
+  check("placeholder: completion replaces the marker",
+    table.concat(buf_lines(s), "\n") == "new line",
+    table.concat(buf_lines(s), "\n"))
+  check("placeholder: entry done with result recorded",
+    paste._state[1].status == "done" and paste._state[1].result_text == "new line"
+      and paste._state[1].result_range.srow == 1
+      and paste._state[1].result_range.ecol == #("new line"))
+end
+
+-- the user can edit freely while the AI runs
+notifs = {}
+do
+  paste._reset_state()
   local s = make_sel({ "first", "second" })
   s.erow, s.ecol = 1, #("first") -- the selection covers line 1 only
-  vim.api.nvim_buf_set_lines(s.buf, 0, 0, true, { "inserted before" }) -- changed!
-  local wins = #vim.api.nvim_list_wins()
-  run(ITEM, s, ok_res('{"nonce":"' .. N .. '","text":"x"}'))
-  check("fallback: selection changed -> popup, buffer not modified",
-    table.concat(buf_lines(s), "\n") == "inserted before\nfirst\nsecond"
-      and #vim.api.nvim_list_wins() == wins + 1,
+  spawn(ITEM, s)
+  vim.api.nvim_buf_set_lines(s.buf, 0, 0, true, { "inserted before" }) -- user edit
+  deliver(ok_res('{"nonce":"' .. N .. '","text":"x"}'))
+  check("placeholder: edits around the marker do not break the insertion",
+    table.concat(buf_lines(s), "\n") == "inserted before\nx\nsecond",
     table.concat(buf_lines(s), "\n"))
-  check("fallback: selection change notified", notified("selection changed"))
+  check("placeholder: result range points at the inserted text",
+    paste._state[1].status == "done" and paste._state[1].result_range.srow == 2)
 end
+
+-- two runs of the same text get distinct markers; the store is written
+notifs = {}
+do
+  paste._reset_state()
+  local s1 = make_sel({ "same" })
+  local s2 = make_sel({ "same" })
+  spawn(ITEM, s1)
+  spawn(ITEM, s2)
+  check("placeholder: identical text gets distinct markers",
+    paste._state[1].marker ~= paste._state[2].marker
+      and paste._state[1].marker:find("^<aipast%-%x%x%x%x%x%x%x%x>$") ~= nil)
+  check("store: state mirrored to the store file",
+    vim.fn.filereadable(paste._store_path) == 1)
+  local okj, decoded = pcall(vim.json.decode,
+    table.concat(vim.fn.readfile(paste._store_path), "\n"))
+  check("store: persisted entries decode to two running runs",
+    okj and type(decoded) == "table" and #decoded == 2
+      and decoded[1].status == "running", tostring(okj))
+  paste._reset_state()
+  local okj2, decoded2 = pcall(vim.json.decode,
+    table.concat(vim.fn.readfile(paste._store_path), "\n"))
+  check("store: reset truncates the store",
+    okj2 and type(decoded2) == "table" and #decoded2 == 0)
+end
+
+-- below output: the marker line is replaced by the result lines
+notifs = {}
+do
+  paste._reset_state()
+  local below = { name = "explain", desc = "", key = "", output = "below",
+    prompt = "Explain: {text}" }
+  local s = make_sel({ "subject", "tail" })
+  s.erow, s.ecol = 1, #("subject")
+  spawn(below, s)
+  check("below: marker replaced the selection, the tail line survives",
+    buf_lines(s)[1]:find("^<aipast%-%x%x%x%x%x%x%x%x>$") ~= nil
+      and buf_lines(s)[2] == "tail", table.concat(buf_lines(s), "\n"))
+  deliver(ok_res('{"nonce":"' .. N .. '","text":"one\\ntwo"}'))
+  check("below: result replaces the marker line",
+    table.concat(buf_lines(s), "\n") == "one\ntwo\ntail",
+    table.concat(buf_lines(s), "\n"))
+  check("below: entry done with the result range",
+    paste._state[1].status == "done" and paste._state[1].output == "below"
+      and paste._state[1].result_range.srow == 1
+      and paste._state[1].result_range.erow == 2)
+end
+
+-- below output with an inline selection: result goes below the line
+notifs = {}
+do
+  paste._reset_state()
+  local below = { name = "explain", desc = "", key = "", output = "below",
+    prompt = "Explain: {text}" }
+  local s = make_sel({ "head subject tail" })
+  s.scol, s.ecol = 5, 12 -- "subject"
+  spawn(below, s)
+  deliver(ok_res('{"nonce":"' .. N .. '","text":"one\\ntwo"}'))
+  check("below: inline marker removed, result inserted below the line",
+    table.concat(buf_lines(s), "\n") == "head  tail\none\ntwo",
+    table.concat(buf_lines(s), "\n"))
+end
+
+-- float output keeps the legacy path entirely (no marker, no entry)
+notifs = {}
+do
+  paste._reset_state()
+  local float_item = { name = "float action", desc = "", key = "", output = "float",
+    prompt = "Show: {text}" }
+  local s = make_sel({ "float old" })
+  spawn(float_item, s)
+  check("float: no marker, no entry",
+    buf_lines(s)[1] == "float old" and #paste._state == 0)
+  local wins = #vim.api.nvim_list_wins()
+  deliver(ok_res('{"nonce":"' .. N .. '","text":"float text"}'))
+  check("float: buffer untouched, result in a popup",
+    buf_lines(s)[1] == "float old" and #vim.api.nvim_list_wins() == wins + 1)
+  vim.api.nvim_win_close(0, true)
+end
+
+-- float: the selection changed while running -> popup (legacy guard intact)
+notifs = {}
+do
+  paste._reset_state()
+  local float_item = { name = "float action", desc = "", key = "", output = "float",
+    prompt = "Show: {text}" }
+  local s = make_sel({ "float old" })
+  spawn(float_item, s)
+  vim.api.nvim_buf_set_lines(s.buf, 0, 0, true, { "changed" })
+  local wins = #vim.api.nvim_list_wins()
+  deliver(ok_res('{"nonce":"' .. N .. '","text":"x"}'))
+  check("float: changed selection -> popup, buffer not modified",
+    #vim.api.nvim_list_wins() == wins + 1 and buf_lines(s)[2] == "float old")
+  check("float: selection change notified", notified("selection changed"))
+  vim.api.nvim_win_close(0, true)
+end
+
+-- orphaned: the user removed the placeholder while running
+notifs = {}
+do
+  paste._reset_state()
+  local s = make_sel({ "keep me" })
+  spawn(ITEM, s)
+  vim.api.nvim_buf_set_lines(s.buf, 0, -1, true, { "user deleted it" })
+  local wins = #vim.api.nvim_list_wins()
+  deliver(ok_res('{"nonce":"' .. N .. '","text":"late result"}'))
+  check("orphaned: deleted marker -> result shown in a popup",
+    #vim.api.nvim_list_wins() == wins + 1)
+  check("orphaned: notified", notified("placeholder"), table.concat(notifs, " / "))
+  check("orphaned: entry status", paste._state[1].status == "orphaned")
+  check("orphaned: buffer untouched",
+    table.concat(buf_lines(s), "\n") == "user deleted it")
+  vim.api.nvim_win_close(0, true)
+end
+
+-- orphaned: the buffer was closed after the marker was placed
+notifs = {}
+do
+  paste._reset_state()
+  local s = make_sel({ "bye" })
+  spawn(ITEM, s)
+  vim.api.nvim_buf_delete(s.buf, { force = true })
+  local wins = #vim.api.nvim_list_wins()
+  deliver(ok_res('{"nonce":"' .. N .. '","text":"x"}'))
+  check("orphaned: buffer closed while running -> popup",
+    #vim.api.nvim_list_wins() == wins + 1)
+  check("orphaned: buffer closure notified", notified("buffer was closed"))
+  check("orphaned: status after buffer closure", paste._state[1].status == "orphaned")
+  vim.api.nvim_win_close(0, true)
+end
+
+-- buffer closed before the run started: legacy popup fallback (no marker)
 notifs = {}
 do
   local s = make_sel({ "gone" })
@@ -365,6 +536,7 @@ do
   run(ITEM, s, ok_res('{"nonce":"' .. N .. '","text":"x"}'))
   check("fallback: buffer closed -> popup", #vim.api.nvim_list_wins() == wins + 1)
   check("fallback: buffer closure notified", notified("buffer was closed"))
+  vim.api.nvim_win_close(0, true)
 end
 vim.notify = real_notify
 
@@ -480,7 +652,7 @@ do
     seen = opts
     error("spawn boom")
   end
-  pcall(paste.run, sys_item, "the text", s3)
+  pcall(paste.run, sys_item, "old", s3)
   vim.system = real_system
   vim.notify = rn
   local found = false
@@ -493,6 +665,183 @@ do
   check("spawn throw: buffer unchanged", table.concat(buf_lines(s3), "\n") == "old")
   check("spawn throw: temp config dir removed",
     seen ~= nil and seen.cwd ~= nil and vim.fn.isdirectory(seen.cwd) == 0)
+end
+
+-- -- cancel ----------------------------------------------------------------------
+do
+  paste._reset_state()
+  local cap = {}
+  vim.notify = function(m) cap[#cap + 1] = m end
+  local function noted(p)
+    for _, m in ipairs(cap) do
+      if m:find(p, 1, true) then
+        return true
+      end
+    end
+    return false
+  end
+  paste.cancel_last()
+  check("cancel: nothing running -> notified", noted("no running AI paste"))
+  local s = make_sel({ "original" })
+  spawn(ITEM, s)
+  paste.cancel_last()
+  check("cancel: marker replaced with the original text",
+    table.concat(buf_lines(s), "\n") == "original", table.concat(buf_lines(s), "\n"))
+  check("cancel: entry status cancelled", paste._state[1].status == "cancelled")
+  check("cancel: notified", noted("original text was restored"),
+    table.concat(cap, " / "))
+  deliver(ok_res('{"nonce":"' .. N .. '","text":"late"}'))
+  check("cancel: late result ignored, text stays original",
+    table.concat(buf_lines(s), "\n") == "original")
+  check("cancel: status stays cancelled after the late result",
+    paste._state[1].status == "cancelled")
+  vim.notify = real_notify
+end
+
+do
+  paste._reset_state()
+  local cap = {}
+  vim.notify = function(m) cap[#cap + 1] = m end
+  local s1 = make_sel({ "one" })
+  local s2 = make_sel({ "two" })
+  spawn(ITEM, s1)
+  spawn(ITEM, s2)
+  paste.cancel_all()
+  check("cancel all: both placeholders restored",
+    table.concat(buf_lines(s1), "\n") == "one"
+      and table.concat(buf_lines(s2), "\n") == "two",
+    table.concat(buf_lines(s1), "\n") .. " / " .. table.concat(buf_lines(s2), "\n"))
+  check("cancel all: both entries cancelled",
+    paste._state[1].status == "cancelled" and paste._state[2].status == "cancelled")
+  deliver(ok_res('{"nonce":"' .. N .. '","text":"late"}'))
+  check("cancel all: late result ignored everywhere",
+    table.concat(buf_lines(s1), "\n") == "one"
+      and table.concat(buf_lines(s2), "\n") == "two")
+  vim.notify = real_notify
+end
+
+-- failure while running restores the original text; failure without the
+-- marker keeps the error popup and marks the entry failed-orphaned
+do
+  paste._reset_state()
+  local cap = {}
+  vim.notify = function(m) cap[#cap + 1] = m end
+  local s = make_sel({ "untouched" })
+  run(ITEM, s, { code = 1, stdout = "", stderr = "boom" })
+  check("failure: status failed, original restored",
+    paste._state[1].status == "failed"
+      and table.concat(buf_lines(s), "\n") == "untouched")
+  local s2 = make_sel({ "gone" })
+  spawn(ITEM, s2)
+  vim.api.nvim_buf_set_lines(s2.buf, 0, -1, true, { "no marker here" })
+  local wins = #vim.api.nvim_list_wins()
+  deliver({ code = 1, stdout = "", stderr = "boom" })
+  check("failure: orphaned marker -> failed-orphaned + error popup",
+    paste._state[2].status == "failed-orphaned"
+      and #vim.api.nvim_list_wins() == wins + 1)
+  vim.api.nvim_win_close(0, true)
+  vim.notify = real_notify
+end
+
+-- restore: only finished runs, only with the cursor inside the result
+do
+  paste._reset_state()
+  local cap = {}
+  vim.notify = function(m) cap[#cap + 1] = m end
+  local function noted(p)
+    for _, m in ipairs(cap) do
+      if m:find(p, 1, true) then
+        return true
+      end
+    end
+    return false
+  end
+  local s = make_sel({ "draft text" })
+  run(ITEM, s, ok_res('{"nonce":"' .. N .. '","text":"one\\ntwo"}'))
+  check("restore: setup, result in the buffer",
+    table.concat(buf_lines(s), "\n") == "one\ntwo")
+  vim.api.nvim_set_current_buf(s.buf)
+  vim.api.nvim_win_set_cursor(0, { 2, 1 }) -- inside "two"
+  paste.restore()
+  check("restore: cursor inside the result restores the original text",
+    table.concat(buf_lines(s), "\n") == "draft text",
+    table.concat(buf_lines(s), "\n"))
+  check("restore: entry status restored", paste._state[1].status == "restored")
+  check("restore: notified", noted("original text was restored"),
+    table.concat(cap, " / "))
+
+  -- cursor outside any AI text: error, nothing changes
+  paste._reset_state()
+  cap = {}
+  local s2 = make_sel({ "draft" })
+  run(ITEM, s2, ok_res('{"nonce":"' .. N .. '","text":"result"}'))
+  vim.api.nvim_set_current_buf(s2.buf)
+  vim.api.nvim_buf_set_lines(s2.buf, -1, -1, true, { "human line" })
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  paste.restore()
+  check("restore: cursor outside -> error, text untouched",
+    table.concat(buf_lines(s2), "\n") == "result\nhuman line"
+      and noted("not inside AI-paste generated text"),
+    table.concat(buf_lines(s2), "\n") .. " / " .. table.concat(cap, " / "))
+  check("restore: entry stays done", paste._state[1].status == "done")
+
+  -- cancelled runs are not restorable
+  paste._reset_state()
+  cap = {}
+  local s3 = make_sel({ "draft" })
+  spawn(ITEM, s3)
+  paste.cancel_last()
+  vim.api.nvim_set_current_buf(s3.buf)
+  paste.restore()
+  check("restore: cancelled runs are not restorable",
+    table.concat(buf_lines(s3), "\n") == "draft"
+      and noted("not inside AI-paste generated text"))
+  vim.notify = real_notify
+end
+
+-- -- status overview buffer -------------------------------------------------------
+do
+  paste._reset_state()
+  local cap = {}
+  vim.notify = function(m) cap[#cap + 1] = m end
+  local s1 = make_sel({ "alpha" })
+  spawn(ITEM, s1)
+  local s2 = make_sel({ "beta" })
+  run(ITEM, s2, ok_res('{"nonce":"' .. N .. '","text":"done text"}'))
+  paste.status()
+  local sb = vim.api.nvim_get_current_buf()
+  check("status: buffer named aipaste://status",
+    vim.api.nvim_buf_get_name(sb) == "aipaste://status",
+    vim.api.nvim_buf_get_name(sb))
+  check("status: nofile scratch without swapfile",
+    vim.bo[sb].buftype == "nofile" and vim.bo[sb].swapfile == false)
+  local lines = vim.api.nvim_buf_get_lines(sb, 0, -1, true)
+  local data = {}
+  for _, l in ipairs(lines) do
+    if l:find(ITEM.name, 1, true) then
+      data[#data + 1] = l
+    end
+  end
+  check("status: both entries listed, newest first",
+    #data == 2 and data[1]:find(paste._state[2].marker, 1, true) ~= nil
+      and data[2]:find(paste._state[1].marker, 1, true) ~= nil,
+    table.concat(lines, "\n"))
+  check("status: marker, model and statuses shown",
+    table.concat(lines, "\n"):find("kit/alias.medium-local", 1, true) ~= nil
+      and table.concat(lines, "\n"):find("running", 1, true) ~= nil
+      and table.concat(lines, "\n"):find("done", 1, true) ~= nil)
+  paste.cancel_last()
+  check("status: cancel applied to the running entry",
+    paste._state[1].status == "cancelled")
+  vim.wait(900) -- let the uv timer re-render
+  lines = vim.api.nvim_buf_get_lines(sb, 0, -1, true)
+  check("status: uv timer re-renders the buffer",
+    table.concat(lines, "\n"):find("cancelled", 1, true) ~= nil,
+    table.concat(lines, "\n"))
+  vim.api.nvim_buf_delete(sb, { force = true }) -- stops the timer via BufWipeout
+  vim.wait(700)
+  check("status: wiped buffer is gone", not vim.api.nvim_buf_is_valid(sb))
+  vim.notify = real_notify
 end
 
 -- restore

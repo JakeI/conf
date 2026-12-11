@@ -1250,3 +1250,50 @@ Verified live in tmux: the visual `g` panel now reads
 `x ➜ open URL/path under cursor`, `% ➜ jump to matching item backwards`
 and `r ➜ +LSP actions`. Pressing `%` alone still jumps immediately
 (complete mapping, no popup) — expected. All 11 test suites pass.
+
+## Round 4b — AI paste: placeholder-based in-flight redesign
+
+`lua/aipaste.lua` rewritten around a placeholder/marker flow so a running AI
+query no longer blocks the buffer, plus a live overview and restore tooling.
+`tests/aipaste_output.lua` grew from 89 to 138 checks; all 11 suites pass.
+
+How it works:
+
+- Invoking a non-float action (`zf`, `zF`, `zg`, `zm`, `zs`, `zS`, custom
+  query) immediately replaces the selection with a marker like
+  `<aipast-3f2a91c0>` (sha256 of text|time|counter, first 8 hex) and runs the
+  AI in the background. The original text is kept in the in-memory entry and
+  mirrored to `stdpath("state")/aipaste.json` (truncated at each nvim start —
+  the in-memory state is authoritative; concurrent nvim instances each keep
+  their own session).
+- While the run is in flight the buffer stays fully editable. On completion
+  the marker is replaced with the result ("replace" actions: in place;
+  "below" actions linewise: the marker line becomes the result lines, inline:
+  the marker is removed and the result is inserted below the line) and the
+  entry records `result_text`/`result_range`. If the marker vanished in the
+  meantime the entry becomes "orphaned" and the result is shown in a float
+  popup instead. Failures restore the original text ("failed") or fall back
+  to the popup ("failed-orphaned").
+- New keybinds and commands: `<leader>zc` / `:AIPasteCancel` cancels the
+  newest running query (status is set to "cancelled" first, so a late result
+  is ignored, then the original text is restored), `<leader>zC` /
+  `:AIPasteCancelAll` cancels all running queries, `<leader>zS` /
+  `:AIPasteStatus` opens a live scratch overview (`aipaste://status`,
+  auto-refreshing, icon per status: ⧗ running ✓ done ↺ restored ⨯ cancelled
+  ✗ failed ? orphaned), `<leader>zU` / `:AIPasteRestore` replaces the
+  AI-generated text under the cursor with the original text (error message
+  when the cursor is not inside generated text; only "done" entries are
+  restorable). Float-output actions (`zd`, `zM`) keep the legacy popup path.
+- The `<leader>z` which-key panel now lists all four helpers with
+  descriptions.
+
+Verified live in tmux with real `opencode run` (kit/alias.medium-local):
+replace flow completed and replaced the marker (~3 s), `zU` restored the
+original, `zU` outside generated text errors, `zS` rendered the overview
+row, `zc` cancelled a running query and ignored the late result, and a
+"below" action completed with the marker line replaced by the result lines.
+Two observations worth keeping: nvim's `vim.system` timeout kill (SIGTERM)
+does not stop opencode promptly — the late callback still fired and the
+entry completed correctly, and `<leader>zc` remains the reliable way to stop
+a run; and because the store file is session-scoped, other nvim instances
+starting meanwhile truncate it (by design — in-memory state is what counts).
