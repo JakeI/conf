@@ -1204,3 +1204,49 @@ and table-mode's auto-align leaves it unchanged.
 - `<C-w>N`/`<C-w>P` move the buffer into the focused window of the target
   tab; if the target tab has multiple windows the other windows keep
   their buffers.
+
+## Visual-mode which-key: describe bare `<Plug>` rows (2026-12-11)
+
+In visual mode the which-key popups showed bare rows — `a ➜` with no
+label, `N ➜ bullets-renumber)`, `x ➜ Markdown_OpenUrlUnderCursor`,
+`% ➜ MatchitVisualBackward)` and a `gr ➜ +1 keymaps` group — while every
+normal-mode panel was fully described.
+
+Root cause: which-key v3 derives a row's label from
+`item.desc`, then from the keymap's `rhs` (so a no-desc `<Plug>` map
+shows the plug name plus a stray `)`), and finally — for group nodes
+with children but no description — from `+N keymaps`. All offenders were
+real keymaps without descriptions that only surface as popups in visual
+mode:
+
+- `ga` in visual mode showed blank: the lazy `keys = { "ga", { "ga", mode = "x" } }`
+  stub has no desc (buffer-local Lua map, empty rhs); the real
+  `<Plug>(EasyAlign)` map that replaces it after load did have one.
+- matchit's visual maps (`g%`, `%`, `[%`, `]%`, `a%`) map straight to
+  `<Plug>(Matchit…)` targets with no descriptions.
+- bullets.vim's `vmap gN <Plug>(bullets-renumber)` (plugin/bullets.vim).
+- vim-markdown's `xmap gx <Plug>(Markdown_OpenUrlUnderCursor)` shadows
+  the built-in `gx` (which has a description) in markdown buffers.
+- the `gr` group node in visual mode contains only nvim 0.12's built-in
+  `gra`, so it had no label of its own.
+
+Fixes:
+
+- `plugins.lua`: the EasyAlign `keys` spec now carries
+  `desc = "align selection"` on both the normal and the visual stub, so
+  the lazy stub is described before the plugin even loads.
+- `plugins.lua` which-key `add()` block: display-only virtual
+  descriptions (no behavior change) for `gr` ("LSP actions" group label),
+  `%` ("jump to matching item"), `g%` ("jump to matching item
+  backwards"), `[%` ("previous open group"), `]%` ("next close group"),
+  `a%` ("around matching item"), `gN` ("renumber list selection", x)
+  and `gx` ("open URL/path under cursor", x).
+- `init.lua`: the `<Space>` → `<Nop>` prefix map gets
+  `desc = "leader prefix"` (was a blank row in the visual `<Space>`
+  panel).
+
+Verified live in tmux: the visual `g` panel now reads
+`a ➜ align selection`, `N ➜ renumber list selection`,
+`x ➜ open URL/path under cursor`, `% ➜ jump to matching item backwards`
+and `r ➜ +LSP actions`. Pressing `%` alone still jumps immediately
+(complete mapping, no popup) — expected. All 11 test suites pass.
