@@ -17,7 +17,7 @@ SHARES=(
     "N|\\\\irs-srv-archiv.irs.kit.edu\\applications\$"
     "O|\\\\irs-srv-archiv.irs.kit.edu\\edv_support\$"
     "F|\\\\irs-fs.irs.kit.edu\\rus\\Projekte"
-    "L|\\\\irs-fs.irs.kit.edu\\lehre\\rus"
+    "L|\\\\irs-fs.irs.kit.edu\\lehre"
     "A|\\\\irs-fs.irs.kit.edu\\rus\\intern"
     "B|\\\\irs-srv-daten.irs.kit.edu\\bibliothek\$"
     "G|\\\\irs-srv-daten.irs.kit.edu\\gruppen\$"
