@@ -24,7 +24,8 @@ SHARES=(
     "S|\\\\irs-srv-daten.irs.kit.edu\\studierende\$"
     "W|\\\\irs-nas.irs.kit.edu\\IRS-Archivdaten\\Archiv_Lehre"
     "T|\\\\irs-fs.irs.kit.edu\\transfer"
-    "R|\\\\irs-srv-daten.irs.kit.edu\\doktoranden\$"
+    "K|\\\\irs-srv-daten.irs.kit.edu\\doktoranden\$"
+    "R|\\\\irs-fs.irs.kit.edu\\rus"
 )
 
 # width of the UNC column, so mount/done output aligns like a table
