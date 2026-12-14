@@ -1,4 +1,6 @@
 global !p
+from pathlib import Path
+
 PARENTH_MATCH = {
 	"(": ")",
 	")": "(",
@@ -403,5 +405,5 @@ endsnippet
 priority 1
 
 snippet sub "use subagents query"
-`!p snip.rv = open(Path.home() ' / ' 'conf' / 'queries' / 'sub.md', 'r').read()`
+`!p snip.rv = open(Path.home() / 'conf' / 'queries' / 'sub.md', 'r').read()`
 endsnippet

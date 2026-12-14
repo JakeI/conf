@@ -10,7 +10,7 @@ and decide what to do next before launching another. Run children in
 parallel only if I explicitly request it and the tasks have independent
 inputs and non-overlapping write scopes.
 
-Prefer KIT GLM Flash for bounded exploration, implementation, or review
+Prefer KIT deepseek 4.1 Flash for bounded exploration, implementation, or review
 when it is suitable and available. Delegate when the task has a clear
 handoff and its tool output can stay in the child. Keep small fixes and
 tightly coupled diagnose–edit–test loops with the agent that already has
