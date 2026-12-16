@@ -30,7 +30,7 @@ kit:
   timeout_seconds: 120
 
 summary:
-  model: kit/alias.medium-local
+  model: kit-litellm/alias.complex-local
   agent: transcriber-summary
   timeout_seconds: 900
   zotero: true
