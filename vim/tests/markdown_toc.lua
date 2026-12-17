@@ -309,21 +309,182 @@ check("keys: visual <S-Left> promotes every selected source heading", vim.wait(1
     and source_line(act_md_buf, 5) == "### Nested"
 end), source_line(act_md_buf, 3) .. " / " .. source_line(act_md_buf, 5))
 
-vim.api.nvim_buf_set_lines(act_md_buf, 0, -1, false, { "## Section", "body" })
-check("keys: reset source synced back to TOC", vim.wait(1500, function()
-  return vim.api.nvim_buf_get_lines(act_toc, 0, 1, false)[1] == "  Section"
-end))
-vim.api.nvim_set_current_win(act_toc_win)
-vim.api.nvim_win_set_cursor(act_toc_win, { 1, 0 })
+local function sync_source(lines, toc_lines)
+  vim.api.nvim_buf_set_lines(act_md_buf, 0, -1, false, lines)
+  return vim.wait(1500, function()
+    return vim.deep_equal(vim.api.nvim_buf_get_lines(act_toc, 0, -1, false), toc_lines)
+  end)
+end
+
+local function focus_toc(row)
+  vim.api.nvim_set_current_win(act_toc_win)
+  vim.api.nvim_win_set_cursor(act_toc_win, { row, 0 })
+end
+
+local function buf_lines(buf)
+  return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+end
+
+-- -- <S-Down> inserts at the end of the current section ----------------------
+check("keys: reset source synced back to TOC", sync_source(
+  { "## Section", "body", "more", "## Next", "tail" }, { "  Section", "  Next" }))
+focus_toc(1)
 drive("<S-Down>New Title<Esc>")
-check("keys: <S-Down> inserts heading below in the markdown buffer",
-  vim.deep_equal(vim.api.nvim_buf_get_lines(act_md_buf, 0, -1, false),
-    { "## Section", "## New Title", "body" }),
-  table.concat(vim.api.nvim_buf_get_lines(act_md_buf, 0, -1, false), "|"))
+check("keys: <S-Down> inserts right above the next heading",
+  vim.deep_equal(buf_lines(act_md_buf),
+    { "## Section", "body", "more", "", "## New Title", "## Next", "tail" }),
+  table.concat(buf_lines(act_md_buf), "|"))
 check("keys: <S-Down> leaves focus in the markdown window",
   vim.api.nvim_get_current_win() == act_md_win and vim.api.nvim_get_current_buf() == act_md_buf)
 check("keys: <S-Down> cursor sits on the new heading",
-  vim.api.nvim_win_get_cursor(act_md_win)[1] == 2)
+  vim.api.nvim_win_get_cursor(act_md_win)[1] == 5)
+
+check("keys: reset source for last-heading test", sync_source(
+  { "## Last", "body" }, { "  Last" }))
+focus_toc(1)
+drive("<S-Down>Tail Heading<Esc>")
+check("keys: <S-Down> on last heading inserts at end of file",
+  vim.deep_equal(buf_lines(act_md_buf),
+    { "## Last", "body", "", "## Tail Heading" }),
+  table.concat(buf_lines(act_md_buf), "|"))
+check("keys: <S-Down> EOF cursor sits on the new heading",
+  vim.api.nvim_win_get_cursor(act_md_win)[1] == 4)
+
+local section_md = {
+  "## Alpha", "alpha body", "", "### Alpha child", "child body",
+  "## Beta", "beta body", "## Gamma", "gamma body",
+}
+local section_toc = { "  Alpha", "    Alpha child", "  Beta", "  Gamma" }
+
+-- -- yank/delete/change operations and registers -----------------------------
+vim.fn.setreg('"', "")
+vim.fn.setreg("0", "")
+check("ops: reset source for yank test", sync_source(section_md, section_toc))
+focus_toc(2)
+drive("yy")
+check("ops: yy yanks the whole section, not just the heading",
+  vim.fn.getreg('"') == "### Alpha child\nchild body\n"
+    and vim.fn.getreg("0") == "### Alpha child\nchild body\n"
+    and vim.fn.getregtype('"') == "V",
+  vim.inspect(vim.fn.getreg('"')))
+check("ops: yank leaves the markdown untouched",
+  vim.deep_equal(buf_lines(act_md_buf), section_md))
+
+focus_toc(3)
+drive('"aY')
+check("ops: named yank register stores the section",
+  vim.fn.getreg("a") == "## Beta\nbeta body\n"
+    and vim.fn.getreg('"') == "## Beta\nbeta body\n",
+  vim.inspect(vim.fn.getreg("a")))
+
+check("ops: reset source for cc", sync_source(section_md, section_toc))
+focus_toc(3)
+drive("ccBeta Two<Esc>")
+check("ops: cc keeps the # prefix and changes the heading",
+  buf_lines(act_md_buf)[6] == "## Beta Two"
+    and buf_lines(act_md_buf)[7] == "beta body"
+    and buf_lines(act_md_buf)[1] == "## Alpha",
+  table.concat(buf_lines(act_md_buf), "|"))
+check("ops: cc focuses the markdown heading in insert/typing position",
+  vim.api.nvim_get_current_win() == act_md_win
+    and vim.api.nvim_win_get_cursor(act_md_win)[1] == 6)
+
+vim.fn.setreg("b", "")
+vim.fn.setreg('"', "")
+vim.fn.setreg("1", "")
+check("ops: reset source for dd", sync_source(section_md, section_toc))
+focus_toc(2)
+drive('"bdd')
+check("ops: dd deletes the heading and its body until the next heading",
+  vim.deep_equal(buf_lines(act_md_buf), {
+    "## Alpha", "alpha body", "", "## Beta", "beta body", "## Gamma", "gamma body",
+  }), table.concat(buf_lines(act_md_buf), "|"))
+check("ops: dd stores deleted section in named/unnamed/numbered registers",
+  vim.fn.getreg("b") == "### Alpha child\nchild body\n"
+    and vim.fn.getreg('"') == "### Alpha child\nchild body\n"
+    and vim.fn.getreg("1") == "### Alpha child\nchild body\n",
+  vim.inspect(vim.fn.getreg("b")))
+check("ops: dd stays in the TOC and refreshes entries", vim.wait(1500, function()
+  return vim.deep_equal(buf_lines(act_toc), { "  Alpha", "  Beta", "  Gamma" })
+end) and vim.api.nvim_get_current_win() == act_toc_win)
+
+-- black-hole register must not disturb the unnamed register
+check("ops: reset source for blackhole delete", sync_source(section_md, section_toc))
+vim.fn.setreg('"', "keep me\n", "l")
+focus_toc(2)
+drive('"_dd')
+check("ops: blackhole delete leaves unnamed register untouched",
+  vim.fn.getreg('"') == "keep me\n")
+
+-- -- visual-mode yank/delete/change -------------------------------------------
+vim.fn.setreg('"', "")
+check("ops: reset source for visual yank", sync_source(section_md, section_toc))
+focus_toc(1)
+drive("VjY")
+local expected_yank = table.concat({
+  "## Alpha", "alpha body", "", "### Alpha child", "child body", "",
+}, "\n")
+check("ops: visual Y yanks selected headings plus their bodies",
+  vim.fn.getreg('"') == expected_yank,
+  vim.inspect(vim.fn.getreg('"')))
+check("ops: visual yank leaves source intact and exits visual",
+  vim.deep_equal(buf_lines(act_md_buf), section_md) and vim.fn.mode() == "n")
+
+vim.fn.setreg('"', "")
+focus_toc(3)
+drive("Vy")
+check("ops: visual y yanks selected section",
+  vim.fn.getreg('"') == "## Beta\nbeta body\n"
+    and vim.fn.mode() == "n",
+  vim.inspect(vim.fn.getreg('"')))
+
+vim.fn.setreg('"', "")
+check("ops: reset source for visual delete", sync_source(section_md, section_toc))
+focus_toc(1)
+drive("Vjd")
+check("ops: visual d deletes selected heading sections including bodies",
+  vim.deep_equal(buf_lines(act_md_buf), {
+    "## Beta", "beta body", "## Gamma", "gamma body",
+  }), table.concat(buf_lines(act_md_buf), "|"))
+check("ops: visual d fills register and exits visual",
+  vim.fn.getreg('"') == expected_yank and vim.fn.mode() == "n",
+  vim.inspect(vim.fn.getreg('"')))
+
+check("ops: reset source for visual change", sync_source(section_md, section_toc))
+focus_toc(1)
+drive("VjcFirst<Esc>")
+check("ops: visual c keeps selected # prefixes, drops bodies, types title",
+  vim.deep_equal(buf_lines(act_md_buf), {
+    "## First", "### ", "## Beta", "beta body", "## Gamma", "gamma body",
+  }), table.concat(buf_lines(act_md_buf), "|"))
+check("ops: visual c focuses markdown insert on first heading",
+  vim.api.nvim_get_current_win() == act_md_win
+    and vim.api.nvim_win_get_cursor(act_md_win)[1] == 1)
+
+-- -- <C-w>= style equalization preserves TOC width ----------------------------
+vim.o.columns = 160
+vim.api.nvim_set_current_win(act_md_win)
+vim.cmd("vsplit")
+local other_win = vim.api.nvim_get_current_win()
+vim.api.nvim_win_set_width(act_toc_win, 31)
+vim.api.nvim_win_set_width(act_md_win, 70)
+local before_toc = vim.api.nvim_win_get_width(act_toc_win)
+local before_other = vim.api.nvim_win_get_width(other_win)
+local before_md = vim.api.nvim_win_get_width(act_md_win)
+toc.equalize_windows()
+local w_toc = vim.api.nvim_win_get_width(act_toc_win)
+local w_md = vim.api.nvim_win_get_width(act_md_win)
+local w_other = vim.api.nvim_win_get_width(other_win)
+check("equalize: setup had unequal non-TOC widths",
+  math.abs(before_md - before_other) > 1 and before_toc > 0,
+  string.format("%d/%d/%d", before_toc, before_md, before_other))
+check("equalize: TOC keeps its width", math.abs(w_toc - before_toc) <= 1,
+  string.format("%d -> %d", before_toc, w_toc))
+check("equalize: remaining windows are equalized",
+  math.abs(w_md - w_other) <= 1,
+  string.format("%d/%d", w_md, w_other))
+check("equalize: TOC winfixwidth is restored",
+  vim.wo[act_toc_win].winfixwidth == false)
 
 io.write(("markdown_toc: %d passed, %d failed\n"):format(passed, #failed))
 for _, f in ipairs(failed) do io.write("  FAIL " .. f .. "\n") end

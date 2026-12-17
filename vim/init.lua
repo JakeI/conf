@@ -378,6 +378,8 @@ vim.keymap.set("n", "<C-w><C-j>", "<Cmd>resize -10<CR>",  { desc = "shrink heigh
 vim.keymap.set("n", "<C-w><C-k>", "<Cmd>resize +10<CR>",  { desc = "grow height" })
 vim.keymap.set("n", "<C-w><C-h>", "<Cmd>vertical resize -10<CR>", { desc = "shrink width" })
 vim.keymap.set("n", "<C-w><C-l>", "<Cmd>vertical resize +10<CR>", { desc = "grow width" })
+vim.keymap.set("n", "<C-w>=", function() require("markdown_toc").equalize_windows() end,
+  { desc = "equalize windows (keep TOC width)" })
 vim.keymap.set("n", "<leader>wh", "<Cmd>set wfh<CR>", { desc = "keep window height constant" })
 vim.keymap.set("n", "<leader>ww", "<Cmd>set wfw<CR>", { desc = "keep window width constant" })
 

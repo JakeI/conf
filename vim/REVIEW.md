@@ -1359,3 +1359,38 @@ in the markdown window). All 11 offline suites pass (`markdown_toc`: 52,
 normal/visual shifting changed the source headings and TOC indentation, and
 `<S-Down>` inserted `# New Heading` below `# Top` with typing continuing in
 insert mode in the markdown buffer.
+
+## Round 7 — TOC sections, registers and equalizing windows (2026-12-17)
+
+- `<C-w>=` now goes through `markdown_toc.equalize_windows()` (mapped in
+  `init.lua`): TOC windows are temporarily marked `winfixwidth`/
+  `winfixheight`, so they keep their current size while all other windows
+  equalize normally, then their previous options are restored.
+- `<S-Down>` in the TOC now inserts at the end of the current heading's
+  section: on the source line just before the next heading, or the last line
+  of the file for the final heading. The body text therefore stays with its
+  heading instead of being separated by the new heading.
+- TOC editing keys operate on whole sections (heading through the line before
+  the next heading):
+  - `cc` keeps the heading's `# ` prefix, removes its title, focuses the
+    markdown buffer and enters insert mode after the prefix.
+  - `dd` deletes the section; `Y` and `yy` yank the section (no heading-only
+    `yy` copy). `Y`/`yy`/`dd` accept register prefixes (`"a`, `"_`, appending
+    uppercase registers) and maintain unnamed/named, `0`/`1` numbered
+    registers with linewise type.
+  - Visual `d`, `c`, `Y` and `y` operate on all selected headings plus every
+    heading's body until the next heading after the selection. Visual `c`
+    keeps each selected heading's `# ` prefix, removes titles/bodies, and
+    starts typing the first title in the markdown buffer; all visual maps
+    leave visual mode.
+- Tests: `tests/markdown_toc.lua` grew to 82 checks covering next-heading and
+  EOF `<S-Down>` placement, `yy`/named `Y`/`cc`/named `dd`/black-hole delete,
+  visual `Y`/`y`/`d`/`c`, register types, and non-equal `<C-w>=` preservation.
+
+Verified live in tmux with the real config: `<C-w>=` preserved TOC width 35
+while equalizing the other two windows to 62/61; `<S-Down>` inserted the new
+heading after the current body directly above the next heading; named `Y`
+stored the complete section linewise; `cc` kept `# ` and typed the new title;
+named `dd` deleted the last section into register `b`; visual `Y`/`d`/`c`
+operated on complete selected sections and exited visual mode. All 11 offline
+suites pass.

@@ -340,15 +340,141 @@ local function shift_toc_visual(toc, delta)
   shift_toc_rows(toc, first, last, delta)
 end
 
--- insert a new heading below the selected source heading using the markdown
--- buffer's conventions, then leave the cursor in insert mode in that buffer
-local function insert_heading_below_toc(toc)
+-- source line range [start, end] (inclusive) covered by TOC rows first..last:
+-- each selected heading plus its body until the next heading / end of file
+local function section_range(toc, first, last)
+  local m = meta[toc]
+  if not m or not vim.api.nvim_buf_is_valid(m.source) then return end
+  local first_row, last_row
+  for row = first, last do
+    if m.lnums[row] then
+      first_row = first_row or row
+      last_row = row
+    end
+  end
+  if not first_row then return end
+  local start_lnum = m.lnums[first_row]
+  local next_lnum = m.lnums[last_row + 1]
+  local total = vim.api.nvim_buf_line_count(m.source)
+  local end_lnum = next_lnum and (next_lnum - 1) or total
+  if end_lnum < start_lnum then end_lnum = start_lnum end
+  return start_lnum, end_lnum, m.source, first_row, last_row
+end
+
+local function write_register(reg, lines, yank)
+  if reg == "_" then return end
+  local target = (reg == nil or reg == "") and '"' or reg
+  local value = table.concat(lines, "\n") .. "\n"
+  if target:match("^[A-Z]$") then
+    local lower = target:lower()
+    value = vim.fn.getreg(lower) .. value
+    target = lower
+  end
+  vim.fn.setreg(target, value, "l")
+  if target ~= '"' then vim.fn.setreg('"', value, "l") end
+  if yank then
+    vim.fn.setreg("0", value, "l")
+  else
+    for i = 9, 2, -1 do
+      local prev = vim.fn.getreg(tostring(i - 1))
+      if prev ~= "" then
+        local kind = vim.fn.getregtype(tostring(i - 1))
+        local opt = kind == "v" and "c" or kind == "V" and "l" or nil
+        if opt then vim.fn.setreg(tostring(i), prev, opt) end
+      end
+    end
+    vim.fn.setreg("1", value, "l")
+  end
+end
+
+local function yank_toc_rows(toc, first, last, reg)
+  local start_lnum, end_lnum, buf = section_range(toc, first, last)
+  if not start_lnum then return end
+  write_register(reg, vim.api.nvim_buf_get_lines(buf, start_lnum - 1, end_lnum, false), true)
+end
+
+local function delete_toc_rows(toc, first, last, reg)
+  local start_lnum, end_lnum, buf = section_range(toc, first, last)
+  if not start_lnum then return end
+  local lines = vim.api.nvim_buf_get_lines(buf, start_lnum - 1, end_lnum, false)
+  write_register(reg, lines, false)
+  vim.api.nvim_buf_set_lines(buf, start_lnum - 1, end_lnum, false, {})
+end
+
+local function heading_prefix(line)
+  return line and line:match("^#+%s+")
+end
+
+local function enter_insert_after_prefix(m, lnum, prefix)
+  local swin = focus_source_heading(m, lnum)
+  if not swin then return end
+  vim.api.nvim_win_set_cursor(swin, { lnum, math.max(0, #prefix - 1) })
+  vim.api.nvim_feedkeys("a", "in", false)
+end
+
+-- remove the current heading's text (keep the # prefix) and start typing
+-- the replacement in the markdown buffer
+local function change_toc_current(toc)
   local m = meta[toc]
   local win = window_showing(toc)
   if not m or not win then return end
   local lnum = m.lnums[vim.api.nvim_win_get_cursor(win)[1]]
-  if not lnum then return end
-  if not focus_source_heading(m, lnum) then return end
+  if not lnum or not vim.api.nvim_buf_is_valid(m.source) then return end
+  local line = vim.api.nvim_buf_get_lines(m.source, lnum - 1, lnum, false)[1]
+  local prefix = heading_prefix(line)
+  if not prefix then return end
+  vim.api.nvim_buf_set_lines(m.source, lnum - 1, lnum, true, { prefix })
+  enter_insert_after_prefix(m, lnum, prefix)
+end
+
+-- visual c: keep each selected heading's # prefix, drop its title and every
+-- line up to the heading after the selection, then type the first title
+local function change_toc_rows(toc, first, last)
+  local start_lnum, end_lnum, buf, first_row, last_row = section_range(toc, first, last)
+  if not start_lnum then return end
+  local m = meta[toc]
+  local prefixes = {}
+  for row = first_row, last_row do
+    local lnum = m.lnums[row]
+    if lnum then
+      local line = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1]
+      local prefix = heading_prefix(line)
+      if prefix then prefixes[#prefixes + 1] = prefix end
+    end
+  end
+  if #prefixes == 0 then return end
+  vim.api.nvim_buf_set_lines(buf, start_lnum - 1, end_lnum, false, prefixes)
+  enter_insert_after_prefix(m, start_lnum, prefixes[1])
+end
+
+local function visual_rows()
+  local s = vim.fn.getpos("v")
+  local e = vim.fn.getpos(".")
+  local first, last = s[2], e[2]
+  if first > last then first, last = last, first end
+  return first, last
+end
+
+local function leave_visual()
+  if vim.fn.mode():match("[vV\22]") then
+    vim.cmd("normal! " .. string.char(27)) -- synchronous: keeps pending typeahead
+  end
+end
+
+-- insert a new heading at the end of the selected heading's section: right
+-- above the next heading, or at the end of the file for the last heading
+local function insert_heading_below_toc(toc)
+  local m = meta[toc]
+  local win = window_showing(toc)
+  if not m or not win then return end
+  local row = vim.api.nvim_win_get_cursor(win)[1]
+  local lnum = m.lnums[row]
+  if not lnum or not vim.api.nvim_buf_is_valid(m.source) then return end
+  local next_lnum = m.lnums[row + 1]
+  local total = vim.api.nvim_buf_line_count(m.source)
+  local target = next_lnum and (next_lnum - 1) or total
+  if target < lnum then target = lnum end
+  if not focus_source_heading(m, target) then return end
   require("markdown").insert_heading_below()
 end
 
@@ -371,9 +497,48 @@ local function set_toc_maps(toc)
       end,
       desc = desc, silent = true })
   end
-  vim.api.nvim_buf_set_keymap(toc, "n", "<S-Down>", "", {
-    callback = function() insert_heading_below_toc(toc) end,
-    desc = "insert heading of same level as above in markdown buffer", silent = true })
+  local function map(mode, lhs, callback, desc)
+    vim.api.nvim_buf_set_keymap(toc, mode, lhs, "", {
+      callback = callback, desc = desc, silent = true })
+  end
+  map("n", "<S-Down>", function() insert_heading_below_toc(toc) end,
+    "insert heading of same level as above in markdown buffer")
+  map("n", "dd", function()
+    local win = window_showing(toc)
+    if not win then return end
+    local row = vim.api.nvim_win_get_cursor(win)[1]
+    delete_toc_rows(toc, row, row, vim.v.register)
+  end, "delete heading and its section")
+  map("n", "cc", function() change_toc_current(toc) end,
+    "change heading text (keep #)")
+  local function yank_current()
+    local win = window_showing(toc)
+    if not win then return end
+    local row = vim.api.nvim_win_get_cursor(win)[1]
+    yank_toc_rows(toc, row, row, vim.v.register)
+  end
+  map("n", "Y", yank_current, "yank heading and its section")
+  map("n", "yy", yank_current, "yank heading and its section")
+  map("x", "d", function()
+    local first, last = visual_rows()
+    leave_visual()
+    delete_toc_rows(toc, first, last, vim.v.register)
+  end, "delete selected heading sections")
+  map("x", "Y", function()
+    local first, last = visual_rows()
+    leave_visual()
+    yank_toc_rows(toc, first, last, vim.v.register)
+  end, "yank selected heading sections")
+  map("x", "y", function()
+    local first, last = visual_rows()
+    leave_visual()
+    yank_toc_rows(toc, first, last, vim.v.register)
+  end, "yank selected heading sections")
+  map("x", "c", function()
+    local first, last = visual_rows()
+    leave_visual()
+    change_toc_rows(toc, first, last)
+  end, "change selected heading sections")
 end
 
 function M.open(focus_source)
@@ -426,6 +591,29 @@ function M.open_auto()
   local need = MIN_WIDTH + KEEP_TEXT + source_gutter(source) + 1
   if vim.o.columns < need then return end -- too small even for the minimum TOC
   M.open(true) -- focus_source: cursor ends in the markdown buffer
+end
+
+-- <C-w>= replacement: equalize normal windows while keeping TOC windows at
+-- their current size
+function M.equalize_windows()
+  local saved = {}
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) then
+      local buf = vim.api.nvim_win_get_buf(win)
+      if meta[buf] then
+        saved[win] = { width = vim.wo[win].winfixwidth, height = vim.wo[win].winfixheight }
+        vim.wo[win].winfixwidth = true
+        vim.wo[win].winfixheight = true
+      end
+    end
+  end
+  vim.cmd("wincmd =")
+  for win, opts in pairs(saved) do
+    if vim.api.nvim_win_is_valid(win) then
+      vim.wo[win].winfixwidth = opts.width
+      vim.wo[win].winfixheight = opts.height
+    end
+  end
 end
 
 return M
