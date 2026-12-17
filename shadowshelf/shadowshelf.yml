@@ -56,7 +56,7 @@ remote:
   batch_size: 2
   chunk_pages: 20
   # Leave paths empty to rely on tesseract being on PATH.
-  tesseract_cmd: ""
-  tessdata_prefix: ""
+  tesseract_cmd: "C:/Program Files/Tesseract-OCR/tesseract.exe"
+  tessdata_prefix: "C:/Program Files/Tesseract-OCR/tessdata"
   connect_timeout: 20
   command_timeout: 120
