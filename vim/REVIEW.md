@@ -1334,3 +1334,28 @@ visual leader panel shows named groups, the visual `<leader>z` panel lists
 all action and helper keys, the visual `g` panel is unchanged, and visual
 `zU` restores. All 11 offline suites pass (146 checks in
 `aipaste_output`).
+
+## Round 6 — Markdown TOC heading keybindings (2026-12-17)
+
+The TOC sidebar now supports the markdown heading keys directly:
+
+- **`<S-Left>` / `<S-Right>` in the TOC** promote/demote the heading on the
+  current TOC row in the underlying markdown buffer; in visual mode every
+  heading represented by the selected TOC rows shifts. The clamping and ATX
+  parsing are shared with the markdown buffer via `markdown.shift_heading_at
+  (buf, lnum, delta)` (extracted from the previous local `shift_line`).
+- **`<S-Down>` in the TOC** focuses the markdown window on the selected
+  heading, calls the existing `markdown.insert_heading_below()` so all its
+  placement/spacing/fold conventions apply, and leaves the cursor in insert
+  mode on the new heading title in the markdown buffer.
+- Refreshes caused by edits made inside the TOC no longer sync the TOC cursor
+  to the source window's (unchanged) cursor position; opening the TOC and
+  source-window edits still sync as before.
+
+`tests/markdown_toc.lua` gained 9 key-driven checks (normal/visual
+`<S-Left>`/`<S-Right>`, TOC cursor retention, `<S-Down>` insertion and focus
+in the markdown window). All 11 offline suites pass (`markdown_toc`: 52,
+`markdown_headings`: 40). Verified live in tmux with the real config: TOC
+normal/visual shifting changed the source headings and TOC indentation, and
+`<S-Down>` inserted `# New Heading` below `# Top` with typing continuing in
+insert mode in the markdown buffer.

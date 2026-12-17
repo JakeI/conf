@@ -231,12 +231,20 @@ local function keep_cursor(cursor, lnum, text, new_text, delta)
   vim.api.nvim_win_set_cursor(0, { lnum, math.max(0, math.min(col, #new_text)) })
 end
 
-local function shift_line(lnum, delta)
-  local text = vim.fn.getline(lnum)
-  local level = heading_level(text)
-  if not level or level + delta < 1 or level + delta > MAX_LEVEL then return end
-  vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, true,
-    { ("#"):rep(level + delta) .. text:sub(level + 1) })
+-- promote/demote the ATX heading on line `lnum` of `buf`; returns true when
+-- the line changed. Used by the markdown buffer and the TOC sidebar.
+local function shift_line(buf, lnum, delta)
+  local line = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, true)[1]
+  local level = line and heading_level(line)
+  if not level or level + delta < 1 or level + delta > MAX_LEVEL then return false end
+  vim.api.nvim_buf_set_lines(buf, lnum - 1, lnum, true,
+    { ("#"):rep(level + delta) .. line:sub(level + 1) })
+  return true
+end
+
+-- public buffer/line form for callers outside the markdown buffer (TOC sidebar)
+function M.shift_heading_at(buf, lnum, delta)
+  return shift_line(buf, lnum, delta)
 end
 
 -- promote (delta=-1) or demote (delta=+1) the nearest heading at or above the
@@ -253,10 +261,10 @@ function M.shift_heading(delta)
   local fold_start = vim.fn.foldclosed(cursor[1])
   if fold_start > 0 then
     for i = fold_start, vim.fn.foldclosedend(fold_start) do
-      shift_line(i, delta)
+      shift_line(0, i, delta)
     end
   else
-    shift_line(lnum, delta)
+    shift_line(0, lnum, delta)
   end
   local new_text = vim.fn.getline(lnum)
   if lnum == cursor[1] and new_text ~= text then
@@ -268,7 +276,7 @@ end
 function M.shift_visual(delta)
   local srow, _, erow, _ = selection_range()
   for lnum = srow, erow do
-    shift_line(lnum, delta)
+    shift_line(0, lnum, delta)
   end
 end
 

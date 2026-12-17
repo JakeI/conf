@@ -252,6 +252,79 @@ check("quit-rule: normal buffer present", toc._only_toc_windows() == false)
 vim.cmd("close")
 check("quit-rule: back to only the TOC", toc._only_toc_windows() == true)
 
+-- -- heading keybindings inside the TOC buffer --------------------------------
+local function drive(seq)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(seq, true, false, true), "mx", false)
+  vim.wait(2000, function() return vim.fn.mode() == "n" end)
+  pcall(vim.cmd, "stopinsert")
+end
+
+local function source_line(buf, lnum)
+  return vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1]
+end
+
+vim.cmd("enew!")
+vim.bo.filetype = "markdown"
+vim.api.nvim_buf_set_lines(0, 0, -1, true, {
+  "# Top", "body", "## First", "body", "### Nested", "body", "## Second",
+})
+vim.cmd("write " .. tmpdir .. "/actions.md")
+local act_md_win, act_md_buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+toc.open()
+local act_toc = vim.api.nvim_get_current_buf()
+local act_toc_win = vim.api.nvim_get_current_win()
+check("keys: opened TOC for the action test",
+  act_toc ~= act_md_buf and act_md_win ~= act_toc_win
+    and vim.fn.fnamemodify(vim.api.nvim_buf_get_name(act_toc), ":t") == "toc:actions.md")
+
+vim.api.nvim_set_current_win(act_toc_win)
+vim.api.nvim_win_set_cursor(act_toc_win, { 2, 0 })
+drive("<S-Right>")
+check("keys: normal <S-Right> demotes source heading", vim.wait(1000, function()
+  return source_line(act_md_buf, 3) == "### First"
+end), source_line(act_md_buf, 3))
+check("keys: TOC refreshes and keeps its cursor row", vim.wait(1500, function()
+  return vim.api.nvim_buf_get_lines(act_toc, 1, 2, false)[1] == "    First"
+end) and vim.api.nvim_win_get_cursor(act_toc_win)[1] == 2,
+  vim.api.nvim_buf_get_lines(act_toc, 1, 2, false)[1])
+
+drive("<S-Left>")
+check("keys: normal <S-Left> promotes source heading", vim.wait(1000, function()
+  return source_line(act_md_buf, 3) == "## First"
+end), source_line(act_md_buf, 3))
+
+vim.api.nvim_win_set_cursor(act_toc_win, { 2, 0 })
+drive("Vj<S-Right><Esc>")
+check("keys: visual <S-Right> demotes every selected source heading", vim.wait(1000, function()
+  return source_line(act_md_buf, 3) == "### First"
+    and source_line(act_md_buf, 5) == "#### Nested"
+end), source_line(act_md_buf, 3) .. " / " .. source_line(act_md_buf, 5))
+check("keys: visual shift leaves unselected headings alone",
+  source_line(act_md_buf, 1) == "# Top" and source_line(act_md_buf, 7) == "## Second")
+
+vim.api.nvim_win_set_cursor(act_toc_win, { 2, 0 })
+drive("Vj<S-Left><Esc>")
+check("keys: visual <S-Left> promotes every selected source heading", vim.wait(1000, function()
+  return source_line(act_md_buf, 3) == "## First"
+    and source_line(act_md_buf, 5) == "### Nested"
+end), source_line(act_md_buf, 3) .. " / " .. source_line(act_md_buf, 5))
+
+vim.api.nvim_buf_set_lines(act_md_buf, 0, -1, false, { "## Section", "body" })
+check("keys: reset source synced back to TOC", vim.wait(1500, function()
+  return vim.api.nvim_buf_get_lines(act_toc, 0, 1, false)[1] == "  Section"
+end))
+vim.api.nvim_set_current_win(act_toc_win)
+vim.api.nvim_win_set_cursor(act_toc_win, { 1, 0 })
+drive("<S-Down>New Title<Esc>")
+check("keys: <S-Down> inserts heading below in the markdown buffer",
+  vim.deep_equal(vim.api.nvim_buf_get_lines(act_md_buf, 0, -1, false),
+    { "## Section", "## New Title", "body" }),
+  table.concat(vim.api.nvim_buf_get_lines(act_md_buf, 0, -1, false), "|"))
+check("keys: <S-Down> leaves focus in the markdown window",
+  vim.api.nvim_get_current_win() == act_md_win and vim.api.nvim_get_current_buf() == act_md_buf)
+check("keys: <S-Down> cursor sits on the new heading",
+  vim.api.nvim_win_get_cursor(act_md_win)[1] == 2)
+
 io.write(("markdown_toc: %d passed, %d failed\n"):format(passed, #failed))
 for _, f in ipairs(failed) do io.write("  FAIL " .. f .. "\n") end
 if #failed > 0 then os.exit(1) end

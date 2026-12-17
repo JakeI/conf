@@ -127,7 +127,7 @@ end
 
 -- Only publish a complete, current snapshot. Body-only edits can move heading
 -- line numbers without changing the TOC text: don't rewrite or resize in that case.
-local function publish(toc, m, scan)
+local function publish(toc, m, scan, sync)
   local lines = #scan.lines > 0 and scan.lines or { "(no headings found)" }
   if not vim.deep_equal(lines, m.lines) then
     vim.bo[toc].modifiable = true
@@ -140,13 +140,13 @@ local function publish(toc, m, scan)
   if win then
     local width = fit_width(scan.width, m.source, win)
     if vim.api.nvim_win_get_width(win) ~= width then vim.api.nvim_win_set_width(win, width) end
-    sync_cursor(toc)
+    if sync then sync_cursor(toc) end
   end
 end
 
 -- Rebuild in bounded batches. Edits or sidebar teardown invalidate unfinished
 -- scans, so stale callbacks can never replace newer contents.
-local function refresh(toc)
+local function refresh(toc, sync)
   local m = meta[toc]
   if not m or not vim.api.nvim_buf_is_loaded(m.source) then return end
   cancel_refresh(m)
@@ -164,7 +164,7 @@ local function refresh(toc)
     if offset < total then
       vim.schedule(step)
     else
-      publish(toc, m, scan)
+      publish(toc, m, scan, sync)
     end
   end
   step()
@@ -178,7 +178,12 @@ local function schedule_live_refresh(toc)
   local delay = math.max(50, tonumber(vim.g.markdown_toc_debounce) or 250)
   if not m.timer then m.timer = assert(vim.uv.new_timer()) end
   m.timer:start(delay, 0, vim.schedule_wrap(function()
-    if meta[toc] == m and m.generation == generation then refresh(toc) end
+    if meta[toc] == m and m.generation == generation then
+      -- edits made from the TOC itself must not move its cursor to the
+      -- source window's (unchanged) heading
+      local win = window_showing(toc)
+      refresh(toc, not win or vim.api.nvim_get_current_win() ~= win)
+    end
   end))
 end
 
@@ -214,7 +219,7 @@ vim.api.nvim_create_autocmd("BufWritePost", {
       if m.source == args.buf and vim.api.nvim_buf_is_valid(toc) then
         -- note: the TOC keeps the name it got at creation (renaming a named
         -- buffer makes nvim keep the old name in a new buffer — junk)
-        refresh(toc)
+        refresh(toc, true)
       end
     end
   end,
@@ -281,13 +286,9 @@ vim.api.nvim_create_autocmd({ "QuitPre", "BufUnload" }, {
 -- ---------------------------------------------------------------------------
 -- public API
 -- ---------------------------------------------------------------------------
--- jump to the heading under the TOC cursor (mapped to <CR> inside the TOC)
-local function jump(toc)
-  local m = meta[toc]
-  local win = window_showing(toc)
-  if not m or not win then return end
-  local lnum = m.lnums[vim.api.nvim_win_get_cursor(win)[1]]
-  if not lnum then return end
+-- focus the markdown window with its cursor on source line `lnum`;
+-- creates a vsplit when the source is not on screen
+local function focus_source_heading(m, lnum)
   if not vim.api.nvim_buf_is_valid(m.source) then
     notify("the source buffer is gone")
     return
@@ -300,6 +301,79 @@ local function jump(toc)
   end
   vim.api.nvim_set_current_win(swin)
   vim.api.nvim_win_set_cursor(swin, { lnum, 0 })
+  return swin
+end
+
+-- jump to the heading under the TOC cursor (mapped to <CR> inside the TOC)
+local function jump(toc)
+  local m = meta[toc]
+  local win = window_showing(toc)
+  if not m or not win then return end
+  local lnum = m.lnums[vim.api.nvim_win_get_cursor(win)[1]]
+  if not lnum then return end
+  focus_source_heading(m, lnum)
+end
+
+-- shift the source headings corresponding to TOC rows first..last
+local function shift_toc_rows(toc, first, last, delta)
+  local m = meta[toc]
+  if not m or first > last then return end
+  local md = require("markdown")
+  for row = first, last do
+    local lnum = m.lnums[row]
+    if lnum then md.shift_heading_at(m.source, lnum, delta) end
+  end
+end
+
+local function shift_toc_current(toc, delta)
+  local win = window_showing(toc)
+  if not win then return end
+  local row = vim.api.nvim_win_get_cursor(win)[1]
+  shift_toc_rows(toc, row, row, delta)
+end
+
+local function shift_toc_visual(toc, delta)
+  local s = vim.fn.getpos("v")
+  local e = vim.fn.getpos(".")
+  local first, last = s[2], e[2]
+  if first > last then first, last = last, first end
+  shift_toc_rows(toc, first, last, delta)
+end
+
+-- insert a new heading below the selected source heading using the markdown
+-- buffer's conventions, then leave the cursor in insert mode in that buffer
+local function insert_heading_below_toc(toc)
+  local m = meta[toc]
+  local win = window_showing(toc)
+  if not m or not win then return end
+  local lnum = m.lnums[vim.api.nvim_win_get_cursor(win)[1]]
+  if not lnum then return end
+  if not focus_source_heading(m, lnum) then return end
+  require("markdown").insert_heading_below()
+end
+
+local function set_toc_maps(toc)
+  vim.api.nvim_buf_set_keymap(toc, "n", "<CR>", "", {
+    callback = function() jump(toc) end, desc = "go to heading in the markdown buffer", silent = true })
+  vim.api.nvim_buf_set_keymap(toc, "n", "q", "<Cmd>close<CR>",
+    { desc = "close the TOC sidebar", silent = true })
+  local shifts = {
+    { "n", "<S-Left>", -1, "promote heading (fewer #)" },
+    { "n", "<S-Right>", 1, "demote heading (more #)" },
+    { "x", "<S-Left>", -1, "promote headings in selection (fewer #)" },
+    { "x", "<S-Right>", 1, "demote headings in selection (more #)" },
+  }
+  for _, spec in ipairs(shifts) do
+    local mode, lhs, delta, desc = spec[1], spec[2], spec[3], spec[4]
+    vim.api.nvim_buf_set_keymap(toc, mode, lhs, "", {
+      callback = function()
+        if mode == "x" then shift_toc_visual(toc, delta) else shift_toc_current(toc, delta) end
+      end,
+      desc = desc, silent = true })
+  end
+  vim.api.nvim_buf_set_keymap(toc, "n", "<S-Down>", "", {
+    callback = function() insert_heading_below_toc(toc) end,
+    desc = "insert heading of same level as above in markdown buffer", silent = true })
 end
 
 function M.open(focus_source)
@@ -322,10 +396,7 @@ function M.open(focus_source)
     meta[toc] = { source = source, lnums = {} }
     vim.b[toc].markdown_toc = true -- statusline.lua renders TOC info for this buffer
     vim.bo[toc].filetype = "markdowntoc"
-    vim.api.nvim_buf_set_keymap(toc, "n", "<CR>", "", {
-      callback = function() jump(toc) end, desc = "go to heading in the markdown buffer", silent = true })
-    vim.api.nvim_buf_set_keymap(toc, "n", "q", "<Cmd>close<CR>",
-      { desc = "close the TOC sidebar", silent = true })
+    set_toc_maps(toc)
   end
   watch_source(toc)
 
@@ -340,7 +411,7 @@ function M.open(focus_source)
   vim.wo[win].number = false
   vim.wo[win].relativenumber = false
   vim.api.nvim_set_current_win(win)
-  refresh(toc)
+  refresh(toc, true)
 
   if focus_source then
     local swin = source_window(source)
