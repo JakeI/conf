@@ -1,0 +1,62 @@
+# shadowshelf configuration
+#
+# Paths may be overridden by CLI flags (--config, --zotero-dir, --output-dir,
+# --state-dir) or SHADOWSHELF_* environment variables.
+
+paths:
+  # Local Zotero data directory (read-only source; SQLite snapshot for metadata).
+  zotero_dir: /mnt/d/val/note/zotero
+  # Mirror root; generated searchable files live under <root>/data and state
+  # under <root>/state.
+  root_dir: /mnt/d/val/note/shadowshelf
+  data_dir: /mnt/d/val/note/shadowshelf/data
+  state_dir: /mnt/d/val/note/shadowshelf/state
+  # Source-specific document subdirectory inside data/.
+  output_subdir: zotero
+
+# Document conversion pipeline shared by local and remote Docling workers.
+pipeline:
+  ocr: true
+  ocr_lang: eng+deu
+  formula: true
+  formula_max_tokens: 512
+  chunk_pages: 20
+  # Extract picture crops as PNG assets referenced from Markdown (assets/<citekey>/fig-*.png)
+  image_assets: true
+  # OCR each figure crop with Tesseract into a sidecar .txt so `rg` finds figure text
+  image_ocr: true
+  # Optional overrides; empty uses tesseract from PATH / TESSDATA_PREFIX
+  tesseract_cmd: ""
+  tessdata_prefix: ""
+
+# Local conversion (shadowshelf update). Docling runs on CPU; formula
+# enrichment is slow.
+local:
+  jobs: 2
+  threads: 4
+
+# Remote GPU conversion (shadowshelf push / pull / status).
+remote:
+  # SSH resolves the port from the host entry (e.g. ~/.ssh/config).
+  host: filmcutter
+  root: C:/Users/dm5635/shadowshelf
+  python: C:/Users/dm5635/shadowshelf/.venv/Scripts/python.exe
+  script: shadowshelf_remote.py
+  device: cuda
+  # Concurrent detached GPU worker processes. Each worker handles one job at a
+  # time; jobs are locked so workers never duplicate chunks. Raise carefully for
+  # larger GPUs (each worker loads its own Docling model set into VRAM).
+  workers: 2
+  # Windows process priority for workers: below_normal or idle keeps normal
+  # desktop processes and SSH sessions ahead of conversion load.
+  priority: below_normal
+  # Docling threads per worker (i7-10700 has 16 logical CPUs; 2 x 8 saturates
+  # CPU while staying preemptible at below-normal priority).
+  threads: 8
+  batch_size: 2
+  chunk_pages: 20
+  # Leave paths empty to rely on tesseract being on PATH.
+  tesseract_cmd: ""
+  tessdata_prefix: ""
+  connect_timeout: 20
+  command_timeout: 120
